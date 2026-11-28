@@ -602,6 +602,24 @@ function ok(name, cond, extra) {
     /권한/.test(denied.text) && denied.retry && denied.demoBtn, denied);
   await p2.screenshot({ path: path.join(SHOTS, '08-permission-denied.png') });
 
+  // 카메라가 없어도 거리 재기는 쓸 수 있다 (조준 화면을 가리지 않게)
+  await p2.click('#btnMeasureLive');
+  await sleep(400);
+  const noCamMeasure = await p2.evaluate(() => ({
+    open: window.SpeedCam.measure.open,
+    permHidden: document.getElementById('permPanel').classList.contains('hidden'),
+    panel: !document.getElementById('measureCtl').classList.contains('hidden')
+  }));
+  ok('카메라 없이도 거리 재기 오버레이 열림 (권한 패널 숨김)',
+    noCamMeasure.open === true && noCamMeasure.permHidden === true && noCamMeasure.panel === true, noCamMeasure);
+  await p2.click('#btnMeasCancel');
+  await sleep(300);
+  const noCamBack = await p2.evaluate(() => ({
+    closed: window.SpeedCam.measure.open === false,
+    perm: !document.getElementById('permPanel').classList.contains('hidden')
+  }));
+  ok('거리 재기 닫으면 권한 안내 패널 복귀', noCamBack.closed && noCamBack.perm, noCamBack);
+
   await p2.click('#btnDemo2');
   await sleep(2400);
   const deniedDemo = await p2.evaluate(() => ({

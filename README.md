@@ -78,7 +78,7 @@ npm start          # http://localhost:3000
 
 ```bash
 npm test             # 단위(28) + API(17) = 45
-npm run test:mobile  # 390×844 실브라우저 58개 항목 (헤드리스 Chrome)
+npm run test:mobile  # 390×844 실브라우저 60개 항목 (헤드리스 Chrome)
 npm run test:live    # 라이브 URL 검증 (LIVE_URL 환경변수)
 ```
 

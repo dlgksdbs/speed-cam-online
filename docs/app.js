@@ -25,6 +25,7 @@
     sourceW: 1280,
     sourceH: 720,
     cameraReady: false,
+    cameraError: false,
     fileUrl: null,
     lastPeakRec: 0,
     gateState: 'idle',
@@ -528,6 +529,7 @@
     el.measureCtl.classList.remove('hidden');
     el.liveCtl.classList.add('hidden');
     el.gateCtl.classList.add('hidden');
+    el.permPanel.classList.add('hidden');   // 조준 화면을 가리지 않게
     setMeasureHeight(meas.height, true);
     syncMeasureUI();
     startLoop();
@@ -551,6 +553,7 @@
     el.liveCtl.classList.toggle('hidden', state.mode !== 'live');
     el.gateCtl.classList.toggle('hidden', state.mode !== 'gate');
     el.mSim.classList.add('hidden');
+    if (state.cameraError && state.source === 'camera') showPerm(true);
     updateReadout();
     drawOverlay(performance.now());
     if (!currentSource()) stopLoop();
@@ -854,6 +857,7 @@
       state.sourceW = el.cam.videoWidth || 1280;
       state.sourceH = el.cam.videoHeight || 720;
       state.cameraReady = true;
+      state.cameraError = false;
       el.cam.classList.toggle('mirror', facing === 'user');
       showBoot(false);
       showPerm(false);
@@ -861,6 +865,7 @@
       startLoop();
     } catch (err) {
       state.cameraReady = false;
+      state.cameraError = true;
       showBoot(false);
       const name = err && err.name ? err.name : '';
       let msg = '권한이 거부되었거나 카메라가 없습니다.<br>데모로 먼저 확인해 보세요.';
