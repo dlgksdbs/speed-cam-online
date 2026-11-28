@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
 <meta name="theme-color" content="#08090c">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="description" content="카메라로 움직이는 물체의 속력을 실시간으로 재는 웹 스피드건 — km/h · m/s">
@@ -90,7 +91,6 @@
       <output id="sensOut">중간</output>
     </div>
     <input type="range" id="sensRange" min="1" max="10" step="1" value="5">
-    <p class="tip">휴대폰을 물체 진행 방향과 <b>수직</b>으로 두고, 거리를 입력한 뒤 흔들리지 않게 고정하세요.</p>
   </section>
 
   <section class="panel hidden" id="gateCtl">
@@ -108,10 +108,10 @@
       <div class="mini"><span>A 선 위치</span><b id="gateAOut">30%</b></div>
       <div class="mini"><span>B 선 위치</span><b id="gateBOut">70%</b></div>
     </div>
-    <p class="tip">화면 위 <b>A</b>·<b>B</b> 선을 좌우로 끌어 옮기세요. 줄자로 잰 <b>A~B 거리</b>만 정확하면 화각·거리 오차 없이 잽니다. 물체가 A를 지난 순간부터 B를 지난 순간까지를 자동으로 재요.</p>
+    <p class="tip">화면 위 <b>A</b>·<b>B</b> 선을 좌우로 끌어 옮기세요. 줄자로 잰 <b>A~B 거리</b>만 정확하면 화각·거리 오차 없이 잽니다.</p>
   </section>
 
-  <section class="records">
+  <section class="records" id="records">
     <div class="rec-head">
       <b>측정 기록</b>
       <span class="count" id="recCount">0</span>
@@ -123,10 +123,19 @@
     </ul>
   </section>
 
+  <section class="help">
+    <b>잘 재는 법</b>
+    <ul>
+      <li>휴대폰을 물체 <b>진행 방향과 수직</b>으로, 흔들리지 않게 고정하세요.</li>
+      <li>거리는 카메라 렌즈에서 <b>물체까지 실제 거리</b>입니다 (줄자로 한 번 재 두면 편해요).</li>
+      <li>가장 정확한 건 <b>구간 통과</b> — A·B 사이 거리만 줄자로 재면 화각·거리 없이도 정확합니다.</li>
+    </ul>
+  </section>
+
   <footer class="foot">
     <span id="srcInfo">카메라 · 1280×720</span>
     <span class="dot">·</span>
-    <span>화각 62° · 거리 5m 기준</span>
+    <span id="setInfo">화각 62° · 거리 5.0m 기준</span>
   </footer>
 </div>
 

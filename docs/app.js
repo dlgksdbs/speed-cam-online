@@ -371,12 +371,12 @@
       ctx.restore();
 
       // 거리 표지판
-      ctx.fillStyle = 'rgba(120,150,180,.16)';
-      ctx.fillRect(W * 0.70, H * 0.30, 120, 96);
-      ctx.fillStyle = 'rgba(160,200,230,.3)';
+      ctx.fillStyle = 'rgba(120,150,180,.10)';
+      ctx.fillRect(W * 0.72, H * 0.60, 120, 96);
+      ctx.fillStyle = 'rgba(160,200,230,.18)';
       ctx.font = '700 20px ui-monospace, monospace';
-      ctx.fillText('TEST', W * 0.70 + 12, H * 0.30 + 40);
-      ctx.fillText('TRACK', W * 0.70 + 12, H * 0.30 + 68);
+      ctx.fillText('TEST', W * 0.72 + 12, H * 0.60 + 40);
+      ctx.fillText('TRACK', W * 0.72 + 12, H * 0.60 + 68);
 
       // 물체 (움직이는 공)
       const y = H * 0.56;
@@ -767,8 +767,8 @@
   function syncFooter() {
     const srcName = state.source === 'demo' ? '데모' : state.source === 'file' ? '동영상' : '카메라';
     el.srcInfo.textContent = srcName + ' · ' + state.sourceW + '×' + state.sourceH;
-    document.querySelector('.foot span:last-child').textContent =
-      '화각 ' + state.fov + '° · 거리 ' + state.distance.toFixed(1) + 'm 기준';
+    const setInfo = document.getElementById('setInfo');
+    if (setInfo) setInfo.textContent = '화각 ' + state.fov + '° · 거리 ' + state.distance.toFixed(1) + 'm 기준';
   }
 
   function toast(msg) {

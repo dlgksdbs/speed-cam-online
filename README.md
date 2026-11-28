@@ -14,7 +14,7 @@
 
 | 실시간 추적 (데모) | 구간 통과 측정 | 카메라 권한 거부 안내 |
 | --- | --- | --- |
-| ![실시간](screenshots/02-demo-live.png) | ![게이트](screenshots/04-gate-result.png) | ![권한](screenshots/08-permission-denied.png) |
+| ![실시간](screenshots/demo-live.png) | ![게이트](screenshots/gate-result.png) | ![권한](screenshots/permission.png) |
 
 ## 라이브
 
