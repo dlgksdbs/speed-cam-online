@@ -18,9 +18,10 @@
 
 ## 라이브
 
-https://speed-cam-online-production.up.railway.app
+**https://dlgksdbs.github.io/speed-cam-online/**
 
 > 카메라 권한은 **HTTPS** 에서만 요청할 수 있습니다. 위 주소는 HTTPS 입니다.
+> 같은 앱이 `server.js`(Express + `/healthz`)로도 돌아가므로, Railway 등 Node 호스팅에 그대로 올릴 수 있습니다.
 
 ## 사용법
 
@@ -53,13 +54,15 @@ npm start          # http://localhost:3000
 ## 테스트
 
 ```bash
-npm test           # 단위(14) + API(17)
-npm run test:mobile  # 390×844 실브라우저 35개 항목 (헤드리스 Chrome)
+npm test             # 단위(14) + API(17) = 31
+npm run test:mobile  # 390×844 실브라우저 36개 항목 (헤드리스 Chrome)
+npm run test:live    # 라이브 URL 검증 (LIVE_URL 환경변수)
 ```
 
 - `test/unit.js` — 픽셀↔미터 변환, 프레임 차이 감지, 추적기 px/s, 구간 통과 보간 시간
 - `test/api.js` — `/healthz`, 정적 파일 Content-Type, SPA 폴백
-- `test/mobile.js` — 가짜 카메라 장치 실행, 데모 추적·속력·기록, 게이트 자동 측정, A선 드래그, 동영상 파일 업로드, 권한 거부 대체 UI, 콘솔 오류 0
+- `test/mobile.js` — 가짜 카메라 장치 실행, 데모 추적·속력·기록, 게이트 자동 측정, A선 드래그, 동영상 파일 업로드·카메라 복귀, 권한 거부 대체 UI, 콘솔 오류 0
+- `test/live.js` — 라이브 주소에서 같은 흐름 + HTTPS·자산 로딩 확인
 
 ## 구조
 
@@ -90,4 +93,4 @@ pxPerMeter              = W / (2 · d · tan(θ/2))
 
 - Node.js + Express (정적 서버만)
 - 프론트엔드: 바닐라 JS · Canvas 2D · getUserMedia · Web Audio — 빌드 도구 없음
-- 배포: GitHub `dlgksdbs/speed-cam-online` → Railway
+- 배포: GitHub `dlgksdbs/speed-cam-online` → GitHub Pages(`docs/`), Railway 배포 가능(Express 서버 포함)

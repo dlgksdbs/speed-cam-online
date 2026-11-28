@@ -10,7 +10,7 @@
    ============================================================================= */
 
 const assert = require('assert');
-const E = require('../public/engine.js');
+const E = require('../docs/engine.js');
 
 let pass = 0;
 const fails = [];
