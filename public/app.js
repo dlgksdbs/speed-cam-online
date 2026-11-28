@@ -1,0 +1,939 @@
+/* =============================================================================
+   SPEED CAM · 카메라 속력 측정기 (UI · 카메라 · 데모 · 기록)
+   ============================================================================= */
+(function () {
+  'use strict';
+
+  const E = window.SpeedEngine;
+  const $ = function (id) { return document.getElementById(id); };
+  const clamp = function (v, a, b) { return v < a ? a : v > b ? b : v; };
+
+  const state = {
+    mode: 'live',
+    source: 'camera',
+    facing: 'environment',
+    distance: 5,
+    fov: 62,
+    sens: 5,
+    gateMeters: 3,
+    gateA: 0.3,
+    gateB: 0.7,
+    sound: true,
+    peak: 0,
+    kmh: 0,
+    mps: 0,
+    sourceW: 1280,
+    sourceH: 720,
+    cameraReady: false,
+    fileUrl: null,
+    lastPeakRec: 0,
+    gateState: 'idle',
+    gateResult: null
+  };
+
+  const el = {
+    stage: $('stage'), cam: $('cam'), demoView: $('demoView'), overlay: $('overlay'),
+    kmh: $('kmh'), mps: $('mps'), gateMsg: $('gateMsg'), readout: document.querySelector('.readout'),
+    peakVal: $('peakVal'), fpsBadge: $('fpsBadge'), resBadge: $('resBadge'), led: $('led'),
+    boot: $('boot'), permPanel: $('permPanel'), permText: $('permText'),
+    modeSeg: $('modeSeg'), liveCtl: $('liveCtl'), gateCtl: $('gateCtl'),
+    gateTip: $('gateTip'), recList: $('recList'), recCount: $('recCount'),
+    gateAOut: $('gateAOut'), gateBOut: $('gateBOut'), srcInfo: $('srcInfo'),
+    fileInput: $('fileInput'), btnSound: $('btnSound'), btnFlip: $('btnFlip')
+  };
+
+  /* ------------------------------------------------------------- 작업 캔버스 */
+  const proc = document.createElement('canvas');
+  proc.width = 160; proc.height = 90;
+  const pctx = proc.getContext('2d', { willReadFrequently: true });
+
+  const detector = new E.Detector({ width: 160, height: 90, minArea: 16 });
+  const tracker = new E.Tracker();
+  const gate = new E.Gate({ A: state.gateA, B: state.gateB, meters: state.gateMeters });
+
+  let raf = 0;
+  let fpsStamps = [];
+  let lastT = 0;
+  let lastSpeedAt = 0;
+
+  /* ------------------------------------------------------------------- 사운드 */
+  let audioCtx = null;
+  function ensureAudio() {
+    if (audioCtx) { if (audioCtx.state === 'suspended') audioCtx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    } catch (e) { audioCtx = null; }
+  }
+  function beep(kind) {
+    if (!state.sound || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    const tones = kind === 'peak'
+      ? [{ f: 1320, t: 0, d: 0.07 }, { f: 1760, t: 0.08, d: 0.1 }]
+      : [{ f: 880, t: 0, d: 0.06 }, { f: 1180, t: 0.07, d: 0.09 }];
+    tones.forEach(function (o) {
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'square';
+      osc.frequency.value = o.f;
+      g.gain.setValueAtTime(0.0001, now + o.t);
+      g.gain.exponentialRampToValueAtTime(0.11, now + o.t + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + o.t + o.d);
+      osc.connect(g).connect(audioCtx.destination);
+      osc.start(now + o.t);
+      osc.stop(now + o.t + o.d + 0.02);
+    });
+  }
+
+  /* -------------------------------------------------------------------- 기록 */
+  const STORE_KEY = 'speedcam.v1';
+  function loadStore() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      if (d && Array.isArray(d.records)) state.records = d.records.slice(0, 60);
+      if (d && typeof d.peak === 'number') state.peak = d.peak;
+      if (d && typeof d.sound === 'boolean') state.sound = d.sound;
+    } catch (e) { /* ignore */ }
+  }
+  state.records = [];
+  function saveStore() {
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify({
+        records: state.records.slice(0, 60), peak: state.peak, sound: state.sound
+      }));
+    } catch (e) { /* ignore */ }
+  }
+  function fmtTime(d) {
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return hh + ':' + mm + ':' + ss;
+  }
+  function addRecord(mode, kmh, mps, extra) {
+    if (!(kmh > 0.2)) return null;
+    const rec = {
+      mode: mode,
+      kmh: Math.round(kmh * 10) / 10,
+      mps: Math.round(mps * 100) / 100,
+      ms: extra && extra.ms ? Math.round(extra.ms) : null,
+      meters: extra && extra.meters ? extra.meters : null,
+      at: Date.now()
+    };
+    state.records.unshift(rec);
+    if (state.records.length > 60) state.records.length = 60;
+    renderRecords();
+    saveStore();
+    return rec;
+  }
+  function renderRecords() {
+    const list = el.recList;
+    el.recCount.textContent = String(state.records.length);
+    if (!state.records.length) {
+      list.innerHTML = '<li class="empty">아직 기록이 없어요. 물체를 비추면 자동으로 최고 속력이 쌓입니다.</li>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    state.records.forEach(function (r) {
+      const li = document.createElement('li');
+      const tag = document.createElement('span');
+      tag.className = 'tag ' + (r.mode === 'gate' ? 'gate' : 'live');
+      tag.textContent = r.mode === 'gate' ? '구간' : '최고';
+      const big = document.createElement('span');
+      big.className = 'big';
+      big.textContent = r.kmh.toFixed(1);
+      const small = document.createElement('span');
+      small.className = 'small';
+      small.textContent = 'km/h · ' + r.mps.toFixed(2) + ' m/s' +
+        (r.ms ? ' · ' + r.ms + 'ms' : '');
+      const time = document.createElement('span');
+      time.className = 'time';
+      time.textContent = fmtTime(new Date(r.at));
+      li.appendChild(tag); li.appendChild(big); li.appendChild(small); li.appendChild(time);
+      frag.appendChild(li);
+    });
+    list.innerHTML = '';
+    list.appendChild(frag);
+  }
+
+  /* --------------------------------------------------------------- 오버레이 */
+  let ovW = 0, ovH = 0, dpr = 1;
+  function fitOverlay() {
+    const r = el.stage.getBoundingClientRect();
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.round(r.width), h = Math.round(r.height);
+    if (w !== ovW || h !== ovH) {
+      ovW = w; ovH = h;
+      el.overlay.width = Math.round(w * dpr);
+      el.overlay.height = Math.round(h * dpr);
+    }
+    return { w: ovW, h: ovH };
+  }
+  function mapper(boxW, boxH) {
+    const sw = state.sourceW || 1280, sh = state.sourceH || 720;
+    const s = Math.max(boxW / sw, boxH / sh);
+    const ox = (boxW - sw * s) / 2;
+    const oy = (boxH - sh * s) / 2;
+    return {
+      x: function (px) { return px * s + ox; },
+      y: function (py) { return py * s + oy; },
+      s: s
+    };
+  }
+
+  function drawOverlay(t) {
+    const box = fitOverlay();
+    const ctx = el.overlay.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, box.w, box.h);
+    const map = mapper(box.w, box.h);
+
+    // 구간 통과 선
+    if (state.mode === 'gate') drawGate(ctx, box);
+
+    if (!tracker.has || state.kmh < 0.25) {
+      if (state.mode === 'live' && state.cameraReady) drawIdleHint(ctx, box);
+      return;
+    }
+
+    const srcW = proc.width, srcH = proc.height;
+    const kx = (state.sourceW || 1280) / srcW;
+    const ky = (state.sourceH || 720) / srcH;
+
+    // 궤적
+    const trail = tracker.trail;
+    if (trail.length > 2) {
+      ctx.beginPath();
+      for (let i = 0; i < trail.length; i++) {
+        const x = map.x(trail[i].x * kx), y = map.y(trail[i].y * ky);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      const grad = ctx.createLinearGradient(0, 0, box.w, 0);
+      grad.addColorStop(0, 'rgba(56,224,200,0)');
+      grad.addColorStop(1, 'rgba(56,224,200,.85)');
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+
+    // 추적 박스
+    const b = tracker.raw;
+    const rx = map.x(b.x * kx), ry = map.y(b.y * ky);
+    const rw = Math.max(18, map.x((b.x + b.w) * kx) - rx);
+    const rh = Math.max(18, map.y((b.y + b.h) * ky) - ry);
+    const cx = rx + rw / 2, cy = ry + rh / 2;
+    const hot = state.kmh > 60;
+    ctx.strokeStyle = hot ? 'rgba(255,120,60,.95)' : 'rgba(56,224,200,.92)';
+    ctx.lineWidth = 2;
+    const corner = Math.min(14, rw * 0.35, rh * 0.35);
+    ctx.beginPath();
+    // 네 모서리 브래킷
+    ctx.moveTo(rx, ry + corner); ctx.lineTo(rx, ry); ctx.lineTo(rx + corner, ry);
+    ctx.moveTo(rx + rw - corner, ry); ctx.lineTo(rx + rw, ry); ctx.lineTo(rx + rw, ry + corner);
+    ctx.moveTo(rx + rw, ry + rh - corner); ctx.lineTo(rx + rw, ry + rh); ctx.lineTo(rx + rw - corner, ry + rh);
+    ctx.moveTo(rx + corner, ry + rh); ctx.lineTo(rx, ry + rh); ctx.lineTo(rx, ry + rh - corner);
+    ctx.stroke();
+
+    // 중심 조준점
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = hot ? '#ff8a4c' : '#38e0c8';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 11, 0, Math.PI * 2);
+    ctx.strokeStyle = hot ? 'rgba(255,138,76,.45)' : 'rgba(56,224,200,.45)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // 속도 라벨
+    const label = state.kmh >= 1 ? Math.round(state.kmh) + ' km/h' : '';
+    if (label) {
+      ctx.font = '600 10px ui-monospace, monospace';
+      const tw = ctx.measureText(label).width + 10;
+      const lx = clamp(cx - tw / 2, 2, box.w - tw - 2);
+      const ly = clamp(ry - 19, 2, box.h - 20);
+      ctx.fillStyle = 'rgba(6,10,14,.78)';
+      ctx.beginPath();
+      if (ctx.roundRect) { ctx.roundRect(lx, ly, tw, 15, 4); ctx.fill(); }
+      else ctx.fillRect(lx, ly, tw, 15);
+      ctx.fillStyle = hot ? '#ffb08a' : '#8ff2e4';
+      ctx.fillText(label, lx + 5, ly + 11);
+    }
+  }
+
+  function drawGate(ctx, box) {
+    const A = state.gateA, B = state.gateB;
+    const active = gate.state;
+    [['A', A, '#ffcc33'], ['B', B, '#38e0c8']].forEach(function (g) {
+      const x = g[1] * box.w;
+      ctx.save();
+      ctx.setLineDash(g[0] === 'A' ? [] : [7, 5]);
+      ctx.strokeStyle = g[2];
+      ctx.lineWidth = 2;
+      ctx.globalAlpha = 0.95;
+      ctx.beginPath();
+      ctx.moveTo(x, 6);
+      ctx.lineTo(x, box.h - 6);
+      ctx.stroke();
+      ctx.restore();
+      // 라벨 + 손잡이
+      ctx.beginPath();
+      ctx.fillStyle = g[2];
+      ctx.globalAlpha = 0.95;
+      if (ctx.roundRect) { ctx.roundRect(x - 9, box.h / 2 - 11, 18, 22, 5); ctx.fill(); }
+      else ctx.fillRect(x - 9, box.h / 2 - 11, 18, 22);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#0b0f14';
+      ctx.font = '800 11px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(g[0], x, box.h / 2 + 4);
+      ctx.textAlign = 'left';
+    });
+
+    // A~B 영역 표시
+    const x1 = Math.min(A, B) * box.w, x2 = Math.max(A, B) * box.w;
+    ctx.fillStyle = active === 'running' ? 'rgba(56,224,200,.13)' : 'rgba(255,204,51,.07)';
+    ctx.fillRect(x1, 0, x2 - x1, box.h);
+
+    // 거리 배지
+    const label = state.gateMeters.toFixed(1) + ' m';
+    ctx.font = '700 10px ui-monospace, monospace';
+    const tw = ctx.measureText(label).width + 12;
+    const mx = (x1 + x2) / 2;
+    ctx.fillStyle = 'rgba(8,12,17,.85)';
+    ctx.beginPath();
+    if (ctx.roundRect) { ctx.roundRect(mx - tw / 2, box.h - 30, tw, 16, 5); ctx.fill(); }
+    else ctx.fillRect(mx - tw / 2, box.h - 30, tw, 16);
+    ctx.fillStyle = active === 'running' ? '#8ff2e4' : '#e8d9a8';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, mx, box.h - 18);
+    ctx.textAlign = 'left';
+  }
+
+  function drawIdleHint(ctx, box) {
+    ctx.font = '600 10px ui-monospace, monospace';
+    ctx.fillStyle = 'rgba(200,214,232,.5)';
+    ctx.textAlign = 'center';
+    ctx.fillText('움직이는 물체를 비춰 주세요', box.w / 2, box.h - 46);
+    ctx.textAlign = 'left';
+  }
+
+  /* ------------------------------------------------------------------ 데모 씬 */
+  const demo = {
+    w: 960, h: 540, speed: 1125, x: -140, last: 0, trail: [],
+    init: function () {
+      el.demoView.width = this.w;
+      el.demoView.height = this.h;
+    },
+    reset: function () {
+      this.x = -140; this.last = 0; this.trail = [];
+    },
+    render: function (t) {
+      const ctx = el.demoView.getContext('2d');
+      const W = this.w, H = this.h;
+      const dt = this.last ? Math.min(0.08, (t - this.last) / 1000) : 0.016;
+      this.last = t;
+      this.x += this.speed * dt;
+      if (this.x > W + 150) this.x = -150;
+
+      // 배경 (정지 화면 — 프레임 차이에 영향 없음)
+      const bg = ctx.createLinearGradient(0, 0, 0, H);
+      bg.addColorStop(0, '#0a1520');
+      bg.addColorStop(0.55, '#0b1017');
+      bg.addColorStop(1, '#05070a');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, W, H);
+
+      // 원근 도로
+      ctx.save();
+      ctx.strokeStyle = 'rgba(70,110,140,.5)';
+      ctx.lineWidth = 2;
+      for (let i = 0; i <= 12; i++) {
+        const yy = H * 0.62 + Math.pow(i / 12, 1.7) * (H * 0.38);
+        ctx.globalAlpha = 0.25 + i * 0.04;
+        ctx.beginPath();
+        ctx.moveTo(0, yy);
+        ctx.lineTo(W, yy);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      // 차선
+      ctx.strokeStyle = 'rgba(255,204,51,.28)';
+      ctx.setLineDash([40, 34]);
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(0, H * 0.83);
+      ctx.lineTo(W, H * 0.83);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // 거리 표지판
+      ctx.fillStyle = 'rgba(120,150,180,.16)';
+      ctx.fillRect(W * 0.70, H * 0.30, 120, 96);
+      ctx.fillStyle = 'rgba(160,200,230,.3)';
+      ctx.font = '700 20px ui-monospace, monospace';
+      ctx.fillText('TEST', W * 0.70 + 12, H * 0.30 + 40);
+      ctx.fillText('TRACK', W * 0.70 + 12, H * 0.30 + 68);
+
+      // 물체 (움직이는 공)
+      const y = H * 0.56;
+      const r = 40;
+      // 잔상
+      for (let i = 10; i >= 1; i--) {
+        ctx.globalAlpha = 0.05 * (11 - i) / 10;
+        ctx.beginPath();
+        ctx.arc(this.x - i * 34, y, r * (0.55 + i * 0.03), 0, Math.PI * 2);
+        ctx.fillStyle = '#ff9d2e';
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      const g = ctx.createRadialGradient(this.x - 12, y - 13, 3, this.x, y, r);
+      g.addColorStop(0, '#fff4c8');
+      g.addColorStop(0.45, '#ffb938');
+      g.addColorStop(1, '#c25a00');
+      ctx.beginPath();
+      ctx.arc(this.x, y, r, 0, Math.PI * 2);
+      ctx.fillStyle = g;
+      ctx.shadowColor = 'rgba(255,150,20,.85)';
+      ctx.shadowBlur = 18;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      // 바닥 반사
+      ctx.globalAlpha = 0.12;
+      ctx.beginPath();
+      ctx.ellipse(this.x, y + r + 18, r * 1.1, 12, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffb938';
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  };
+
+  /* ------------------------------------------------------------------ 소스 */
+  function currentSource() {
+    if (state.source === 'demo') return { el: el.demoView, w: demo.w, h: demo.h, kind: 'demo' };
+    if (!el.cam.videoWidth) return null;
+    return { el: el.cam, w: el.cam.videoWidth, h: el.cam.videoHeight, kind: state.source };
+  }
+
+  function showBoot(on, text) {
+    el.boot.classList.toggle('hidden', !on);
+    if (text) el.boot.lastChild.textContent = text;
+  }
+  function showPerm(on, text) {
+    el.permPanel.classList.toggle('hidden', !on);
+    if (text) el.permText.innerHTML = text;
+  }
+
+  async function startCamera(facing) {
+    stopLoop();
+    showPerm(false);
+    showBoot(true, '카메라 준비 중…');
+    el.demoView.classList.add('hidden');
+    el.cam.classList.remove('hidden');
+    state.source = 'camera';
+    syncSourceButtons();
+    try {
+      if (el.cam.srcObject) {
+        el.cam.srcObject.getTracks().forEach(function (tr) { tr.stop(); });
+        el.cam.srcObject = null;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('unsupported');
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: { ideal: facing },
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        }
+      });
+      el.cam.srcObject = stream;
+      await el.cam.play().catch(function () {});
+      if (el.cam.readyState < 2) {
+        await new Promise(function (res) {
+          el.cam.addEventListener('loadedmetadata', res, { once: true });
+          setTimeout(res, 1500);
+        });
+      }
+      state.sourceW = el.cam.videoWidth || 1280;
+      state.sourceH = el.cam.videoHeight || 720;
+      state.cameraReady = true;
+      el.cam.classList.toggle('mirror', facing === 'user');
+      showBoot(false);
+      showPerm(false);
+      resetMeasure();
+      startLoop();
+    } catch (err) {
+      state.cameraReady = false;
+      showBoot(false);
+      const name = err && err.name ? err.name : '';
+      let msg = '권한이 거부되었거나 카메라가 없습니다.<br>데모로 먼저 확인해 보세요.';
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        msg = '카메라 권한이 거부되었습니다.<br>주소창의 자물쇠 → 카메라 허용 후 다시 시도하세요.';
+      } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+        msg = '사용 가능한 카메라를 찾지 못했습니다.<br>데모나 동영상 파일로 확인할 수 있어요.';
+      } else if (name === 'NotReadableError') {
+        msg = '다른 앱이 카메라를 쓰고 있습니다.<br>그 앱을 닫고 다시 시도하세요.';
+      }
+      showPerm(true, msg);
+      setSourceButton('camera', false);
+      el.srcInfo.textContent = '카메라 없음';
+    }
+  }
+
+  function startDemo() {
+    stopLoop();
+    if (el.cam.srcObject) {
+      el.cam.srcObject.getTracks().forEach(function (tr) { tr.stop(); });
+      el.cam.srcObject = null;
+    }
+    el.cam.removeAttribute('src');
+    el.cam.load();
+    el.cam.classList.add('hidden');
+    el.demoView.classList.remove('hidden');
+    demo.init();
+    demo.reset();
+    state.source = 'demo';
+    state.sourceW = demo.w;
+    state.sourceH = demo.h;
+    state.cameraReady = true;
+    syncFooter();
+    showPerm(false);
+    showBoot(false);
+    syncSourceButtons();
+    resetMeasure();
+    startLoop();
+  }
+
+  function startFile(file) {
+    stopLoop();
+    if (el.cam.srcObject) {
+      el.cam.srcObject.getTracks().forEach(function (tr) { tr.stop(); });
+      el.cam.srcObject = null;
+    }
+    if (state.fileUrl) URL.revokeObjectURL(state.fileUrl);
+    state.fileUrl = URL.createObjectURL(file);
+    el.demoView.classList.add('hidden');
+    el.cam.classList.remove('hidden');
+    el.cam.classList.remove('mirror');
+    el.cam.src = state.fileUrl;
+    el.cam.loop = true;
+    state.source = 'file';
+    syncSourceButtons();
+    showPerm(false);
+    showBoot(true, '영상 불러오는 중…');
+    el.cam.play().then(function () {
+      state.sourceH = el.cam.videoHeight || 720;
+      state.sourceW = el.cam.videoWidth || 1280;
+      state.cameraReady = true;
+      syncFooter();
+      showBoot(false);
+      resetMeasure();
+      startLoop();
+    }).catch(function () {
+      showBoot(false);
+      showPerm(true, '이 동영상을 재생할 수 없습니다.<br>MP4(H.264) 파일을 써 보세요.');
+    });
+  }
+
+  function syncSourceButtons() {
+    document.querySelectorAll('.src').forEach(function (b) {
+      b.classList.toggle('on', b.dataset.src === state.source);
+    });
+  }
+  function setSourceButton(kind, on) {
+    document.querySelectorAll('.src').forEach(function (b) {
+      if (b.dataset.src === kind) b.classList.toggle('on', on);
+    });
+  }
+
+  /* ------------------------------------------------------------------ 루프 */
+  function startLoop() {
+    if (!raf) raf = requestAnimationFrame(loop);
+  }
+  function stopLoop() {
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+  }
+  function resetMeasure() {
+    tracker.reset();
+    gate.reset();
+    state.kmh = 0; state.mps = 0;
+    state.gateState = 'idle'; state.gateResult = null;
+    detector.reset();
+    updateReadout();
+  }
+
+  function sensThreshold(s) {
+    return Math.round(46 - s * 4);
+  }
+
+  function loop(t) {
+    raf = requestAnimationFrame(loop);
+    const src = currentSource();
+    if (!src) { drawOverlay(t); return; }
+
+    // FPS 계산
+    fpsStamps.push(t);
+    while (fpsStamps.length > 2 && t - fpsStamps[0] > 1000) fpsStamps.shift();
+    if (fpsStamps.length > 5) {
+      const span = (fpsStamps[fpsStamps.length - 1] - fpsStamps[0]) / 1000;
+      if (span > 0.2) el.fpsBadge.textContent = Math.round((fpsStamps.length - 1) / span) + ' FPS';
+    }
+    if (el.resBadge.textContent !== src.w + '×' + src.h) {
+      el.resBadge.textContent = src.w + '×' + src.h;
+    }
+
+    // 데모는 매 프레임 그린다
+    if (src.kind === 'demo') demo.render(t);
+
+    // 처리용 캔버스 크기를 소스 비율에 맞춤
+    const pw = 160;
+    const ph = Math.max(48, Math.round((pw * src.h) / src.w));
+    if (proc.width !== pw || proc.height !== ph) {
+      proc.width = pw; proc.height = ph;
+      detector.resize(pw, ph);
+      tracker.reset();
+    }
+
+    try {
+      pctx.drawImage(src.el, 0, 0, pw, ph);
+    } catch (e) {
+      drawOverlay(t);
+      return;
+    }
+    const img = pctx.getImageData(0, 0, pw, ph);
+    const blobs = detector.detect(img.data, sensThreshold(state.sens));
+
+    // 추적 대상 고르기: 이전 위치와 가까운 것 우선
+    let target = null;
+    if (blobs.length) {
+      if (tracker.has) {
+        let best = null, bestD = Infinity;
+        for (let i = 0; i < blobs.length; i++) {
+          const d = Math.hypot(blobs[i].cx - tracker.cx, blobs[i].cy - tracker.cy);
+          if (d < bestD) { bestD = d; best = blobs[i]; }
+        }
+        target = bestD < pw * 0.3 ? best : blobs[0];
+      } else {
+        target = blobs[0];
+      }
+    }
+
+    tracker.update(target, t, pw);
+
+    // 픽셀 속도 → 실제 속력
+    const scale = src.w / pw;
+    const pxPerSec = tracker.speed() * scale;
+    const conv = E.toSpeeds(pxPerSec, {
+      distanceM: state.distance,
+      fovDeg: state.fov,
+      frameWidthPx: src.w
+    });
+    let kmh = conv.kmh;
+    if (!tracker.has || tracker.missing > 3) kmh = 0;
+    if (kmh < 0.4) kmh = 0;
+    state.kmh = kmh;
+    state.mps = kmh / 3.6;
+
+    // 최고 속력 + 자동 기록 (실시간 모드에서만)
+    if (state.mode === 'live' && kmh > state.peak + 0.05) {
+      state.peak = kmh;
+      el.peakVal.textContent = String(Math.round(kmh));
+      if (kmh > 2 && t - state.lastPeakRec > 1200) {
+        state.lastPeakRec = t;
+        addRecord('live', kmh, state.mps);
+        beep('peak');
+      }
+    }
+
+    // 구간 통과 게이트
+    if (state.mode === 'gate') {
+      const box = fitOverlay();
+      const map = mapper(box.w, box.h);
+      const cxDisp = map.x(tracker.cx * scale);
+      const frac = cxDisp / box.w;
+      if (tracker.has && tracker.missing < 3 && tracker.speed() * scale > 8) {
+        const ev = gate.update(frac, t);
+        if (ev && ev.type === 'start') {
+          state.gateState = 'running';
+          beep('start');
+        } else if (ev && ev.type === 'finish') {
+          state.gateState = 'done';
+          state.gateResult = ev;
+          state.kmh = ev.kmh;
+          state.mps = ev.mps;
+          if (ev.kmh > state.peak) {
+            state.peak = ev.kmh;
+            el.peakVal.textContent = String(Math.round(ev.kmh));
+          }
+          addRecord('gate', ev.kmh, ev.mps, { ms: ev.ms, meters: ev.meters });
+          beep('peak');
+        }
+      } else {
+        gate.update(null, t);
+      }
+    }
+
+    updateReadout();
+    drawOverlay(t);
+  }
+
+  function updateReadout() {
+    if (state.mode === 'gate' && state.gateState === 'done' && state.gateResult) {
+      el.kmh.textContent = String(Math.round(state.gateResult.kmh));
+      el.mps.textContent = state.gateResult.mps.toFixed(2);
+      el.gateMsg.textContent = Math.round(state.gateResult.ms) + 'ms · ' + state.gateResult.meters.toFixed(1) + 'm';
+      el.readout.classList.add('hot');
+      el.readout.classList.remove('slow');
+      el.readout.classList.add('flash');
+      clearTimeout(updateReadout._flash);
+      updateReadout._flash = setTimeout(function () { el.readout.classList.remove('flash'); }, 700);
+      return;
+    }
+    if (state.mode === 'gate') {
+      const run = state.gateState === 'running';
+      el.kmh.textContent = run ? '—' : '0';
+      el.mps.textContent = '0.00';
+      el.gateMsg.textContent = run ? '⏱ 측정 중…' : 'A선 앞에서 대기';
+      el.readout.classList.remove('hot');
+      el.readout.classList.toggle('slow', !run);
+      return;
+    }
+    const k = state.kmh;
+    el.kmh.textContent = k >= 10 ? String(Math.round(k)) : k > 0 ? k.toFixed(1) : '0';
+    el.mps.textContent = k.toFixed(2);
+    el.gateMsg.textContent = k > 0 ? '추적 중' : '움직이는 물체를 비춰 주세요';
+    el.readout.classList.toggle('hot', k > 60);
+    el.readout.classList.toggle('slow', k < 1);
+  }
+
+  /* ------------------------------------------------------------------ 모드 */
+  function setMode(mode) {
+    if (state.mode === mode) return;
+    state.mode = mode;
+    document.querySelectorAll('#modeSeg button').forEach(function (b) {
+      b.classList.toggle('on', b.dataset.mode === mode);
+    });
+    el.liveCtl.classList.toggle('hidden', mode !== 'live');
+    el.gateCtl.classList.toggle('hidden', mode !== 'gate');
+    if (el.gateTip) el.gateTip.classList.toggle('hidden', mode !== 'gate');
+    gate.A = state.gateA; gate.B = state.gateB; gate.meters = state.gateMeters;
+    tracker.reset();
+    gate.reset();
+    state.gateState = 'idle';
+    state.gateResult = null;
+    state.kmh = 0; state.mps = 0;
+    updateReadout();
+  }
+
+  /* ------------------------------------------------------------------ UI 연결 */
+  function setDistance(m) {
+    state.distance = m;
+    const r = $('distRange');
+    r.value = String(m);
+    $('distOut').textContent = m.toFixed(1) + ' m';
+    document.querySelectorAll('#distPresets button').forEach(function (b) {
+      b.classList.toggle('on', Math.abs(parseFloat(b.dataset.d) - m) < 0.001);
+    });
+    syncFooter();
+  }
+  function setFov(v) {
+    state.fov = v;
+    $('fovRange').value = String(v);
+    $('fovOut').textContent = v + '°';
+    syncFooter();
+  }
+  function setSens(v) {
+    state.sens = v;
+    $('sensRange').value = String(v);
+    const names = ['아주 둔감', '아주 둔감', '둔감', '둔감', '보통', '보통', '민감', '민감', '아주 민감', '아주 민감'];
+    $('sensOut').textContent = names[v - 1] || '보통';
+  }
+  function setGateMeters(m) {
+    state.gateMeters = m;
+    gate.setMeters(m);
+    $('gateRange').value = String(m);
+    $('gateOut').textContent = m.toFixed(1) + ' m';
+    document.querySelectorAll('#gatePresets button').forEach(function (b) {
+      b.classList.toggle('on', Math.abs(parseFloat(b.dataset.g) - m) < 0.001);
+    });
+  }
+  function syncFooter() {
+    const srcName = state.source === 'demo' ? '데모' : state.source === 'file' ? '동영상' : '카메라';
+    el.srcInfo.textContent = srcName + ' · ' + state.sourceW + '×' + state.sourceH;
+    document.querySelector('.foot span:last-child').textContent =
+      '화각 ' + state.fov + '° · 거리 ' + state.distance.toFixed(1) + 'm 기준';
+  }
+
+  function toast(msg) {
+    let t = document.getElementById('toast');
+    if (!t) {
+      t = document.createElement('div');
+      t.id = 'toast';
+      t.style.cssText = 'position:fixed;left:50%;bottom:22px;transform:translateX(-50%);' +
+        'background:rgba(20,24,32,.95);border:1px solid #2b3444;color:#e9eef7;font-size:12px;' +
+        'font-weight:700;padding:8px 14px;border-radius:20px;z-index:99;box-shadow:0 8px 24px rgba(0,0,0,.6);' +
+        'transition:opacity .25s;pointer-events:none;white-space:nowrap';
+      document.body.appendChild(t);
+    }
+    t.textContent = msg;
+    t.style.opacity = '1';
+    clearTimeout(t._tm);
+    t._tm = setTimeout(function () { t.style.opacity = '0'; }, 1600);
+  }
+
+  /* ------------------------------------------------------------------ 이벤트 */
+  el.modeSeg.addEventListener('click', function (e) {
+    const b = e.target.closest('button[data-mode]');
+    if (b) setMode(b.dataset.mode);
+  });
+
+  document.querySelector('.sourcebar').addEventListener('click', function (e) {
+    const b = e.target.closest('button[data-src]');
+    if (!b) return;
+    const kind = b.dataset.src;
+    if (kind === 'camera') startCamera(state.facing);
+    else if (kind === 'demo') startDemo();
+    else if (kind === 'file') el.fileInput.click();
+  });
+
+  el.fileInput.addEventListener('change', function () {
+    const f = el.fileInput.files && el.fileInput.files[0];
+    if (f) startFile(f);
+    el.fileInput.value = '';
+  });
+
+  $('btnRetry').addEventListener('click', function () { startCamera(state.facing); });
+  $('btnDemo2').addEventListener('click', startDemo);
+  $('btnFile2').addEventListener('click', function () { el.fileInput.click(); });
+
+  $('btnFlip').addEventListener('click', function () {
+    if (state.source !== 'camera') { toast('카메라 모드에서만 전환됩니다'); return; }
+    state.facing = state.facing === 'environment' ? 'user' : 'environment';
+    el.btnFlip.classList.add('spin');
+    setTimeout(function () { el.btnFlip.classList.remove('spin'); }, 650);
+    startCamera(state.facing);
+    toast(state.facing === 'environment' ? '후면 카메라' : '전면 카메라');
+  });
+
+  el.btnSound.addEventListener('click', function () {
+    state.sound = !state.sound;
+    el.btnSound.classList.toggle('off', !state.sound);
+    el.btnSound.textContent = state.sound ? '🔔' : '🔕';
+    if (state.sound) { ensureAudio(); beep('start'); }
+    saveStore();
+  });
+
+  $('distRange').addEventListener('input', function () { setDistance(parseFloat(this.value)); });
+  $('distPresets').addEventListener('click', function (e) {
+    const b = e.target.closest('button');
+    if (b) setDistance(parseFloat(b.dataset.d));
+  });
+  $('fovRange').addEventListener('input', function () { setFov(parseInt(this.value, 10)); });
+  $('sensRange').addEventListener('input', function () { setSens(parseInt(this.value, 10)); });
+  $('gateRange').addEventListener('input', function () { setGateMeters(parseFloat(this.value)); });
+  $('gatePresets').addEventListener('click', function (e) {
+    const b = e.target.closest('button');
+    if (b) setGateMeters(parseFloat(b.dataset.g));
+  });
+
+  $('btnClear').addEventListener('click', function () {
+    state.records = [];
+    state.peak = 0;
+    el.peakVal.textContent = '0';
+    renderRecords();
+    saveStore();
+    toast('기록을 비웠습니다');
+  });
+  $('btnSave').addEventListener('click', function () {
+    const k = state.kmh;
+    if (!(k > 0.2)) { toast('측정된 속력이 없어요'); return; }
+    addRecord(state.mode === 'gate' ? 'gate' : 'live', k, state.mps,
+      state.gateResult && state.mode === 'gate' ? state.gateResult : null);
+    toast(k.toFixed(1) + ' km/h 저장');
+  });
+
+  // 구간 선 드래그
+  let dragLine = null;
+  function stageX(evt) {
+    const r = el.stage.getBoundingClientRect();
+    return clamp((evt.clientX - r.left) / r.width, 0.02, 0.98);
+  }
+  function pickLine(x) {
+    const dA = Math.abs(x - state.gateA), dB = Math.abs(x - state.gateB);
+    if (Math.min(dA, dB) > 0.09) return null;
+    return dA <= dB ? 'A' : 'B';
+  }
+  el.overlay.addEventListener('pointerdown', function (e) {
+    ensureAudio();
+    if (state.mode !== 'gate') return;
+    const x = stageX(e);
+    const line = pickLine(x);
+    if (!line) return;
+    dragLine = line;
+    try { el.overlay.setPointerCapture(e.pointerId); } catch (err) { /* 합성 이벤트 등 */ }
+    e.preventDefault();
+  });
+  el.overlay.addEventListener('pointermove', function (e) {
+    if (!dragLine) return;
+    const x = stageX(e);
+    if (dragLine === 'A') state.gateA = clamp(x, 0.02, state.gateB - 0.04);
+    else state.gateB = clamp(x, state.gateA + 0.04, 0.98);
+    gate.A = state.gateA; gate.B = state.gateB;
+    el.gateAOut.textContent = Math.round(state.gateA * 100) + '%';
+    el.gateBOut.textContent = Math.round(state.gateB * 100) + '%';
+    gate.reset();
+    state.gateState = 'idle';
+  });
+  el.overlay.addEventListener('pointerup', function () { dragLine = null; });
+  el.overlay.addEventListener('pointercancel', function () { dragLine = null; });
+
+  document.addEventListener('pointerdown', ensureAudio, { once: true });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) stopLoop();
+    else if (state.cameraReady) startLoop();
+  });
+
+  /* ------------------------------------------------------------------ 시작 */
+  loadStore();
+  renderRecords();
+  el.peakVal.textContent = String(Math.round(state.peak));
+  el.btnSound.textContent = state.sound ? '🔔' : '🔕';
+  el.btnSound.classList.toggle('off', !state.sound);
+  setDistance(state.distance);
+  setFov(state.fov);
+  setSens(state.sens);
+  setGateMeters(state.gateMeters);
+  el.gateAOut.textContent = Math.round(state.gateA * 100) + '%';
+  el.gateBOut.textContent = Math.round(state.gateB * 100) + '%';
+  syncFooter();
+  updateReadout();
+
+  // 테스트/디버그용 훅
+  window.SpeedCam = {
+    state: state, gate: gate, tracker: tracker, detector: detector,
+    setMode: setMode, setDistance: setDistance, setFov: setFov, setSens: setSens,
+    setGateMeters: setGateMeters, startDemo: startDemo, startCamera: startCamera,
+    addRecord: addRecord, demo: demo,
+    setGates: function (a, b) {
+      state.gateA = a; state.gateB = b; gate.A = a; gate.B = b;
+      gate.reset();
+      state.gateState = 'idle';
+      state.gateResult = null;
+      el.gateAOut.textContent = Math.round(a * 100) + '%';
+      el.gateBOut.textContent = Math.round(b * 100) + '%';
+    },
+    reading: function () {
+      return { kmh: state.kmh, mps: state.mps, peak: state.peak, mode: state.mode, gateState: state.gateState };
+    }
+  };
+
+  // 자동으로 카메라를 켜 본다 (거부되면 데모 패널)
+  startCamera(state.facing);
+})();

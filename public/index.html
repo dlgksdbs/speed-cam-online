@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#08090c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="description" content="카메라로 움직이는 물체의 속력을 실시간으로 재는 웹 스피드건 — km/h · m/s">
+<title>SPEED CAM · 카메라 속력 측정기</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📷</text></svg>">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="led" id="led"></span>
+      <span class="brand-txt">SPEED<i>CAM</i></span>
+    </div>
+    <div class="top-right">
+      <span class="badge" id="fpsBadge">-- FPS</span>
+      <span class="badge" id="resBadge">--</span>
+      <button class="iconbtn" id="btnFlip" title="전면/후면 카메라 전환" aria-label="카메라 전환">⟳</button>
+      <button class="iconbtn" id="btnSound" title="비프음 켜기/끄기" aria-label="소리">🔔</button>
+    </div>
+  </header>
+
+  <section class="stage" id="stage">
+    <video id="cam" playsinline muted autoplay></video>
+    <canvas id="demoView" class="hidden"></canvas>
+    <canvas id="overlay"></canvas>
+
+    <div class="stage-top">
+      <div class="seg" id="modeSeg" role="tablist">
+        <button class="on" data-mode="live" role="tab">실시간 추적</button>
+        <button data-mode="gate" role="tab">구간 통과</button>
+      </div>
+      <div class="peak" id="peakChip"><span>최고</span><b id="peakVal">0</b><i>km/h</i></div>
+    </div>
+
+    <div class="readout">
+      <div class="num"><b id="kmh">0</b><span class="u">km/h</span></div>
+      <div class="sub"><b id="mps">0.0</b> m/s<span class="sep">·</span><span id="gateMsg">대기 중</span></div>
+    </div>
+
+    <div class="overlay-msg hidden" id="permPanel">
+      <div class="pm-ico">📷</div>
+      <h2>카메라를 쓸 수 없어요</h2>
+      <p id="permText">권한이 거부되었거나 카메라가 없습니다.<br>데모로 먼저 확인해 보세요.</p>
+      <div class="pm-btns">
+        <button class="btn primary" id="btnRetry">다시 시도</button>
+        <button class="btn" id="btnDemo2">🎬 데모 플레이</button>
+        <button class="btn" id="btnFile2">📁 동영상 파일</button>
+      </div>
+      <p class="tiny">HTTPS 주소에서만 카메라 권한을 요청할 수 있습니다.</p>
+    </div>
+
+    <div class="boot" id="boot"><span class="spin"></span>카메라 준비 중…</div>
+  </section>
+
+  <div class="sourcebar">
+    <button class="src on" data-src="camera">📷 카메라</button>
+    <button class="src" data-src="demo">🎬 데모</button>
+    <button class="src" data-src="file">📁 동영상</button>
+    <input type="file" id="fileInput" accept="video/*" class="hidden">
+  </div>
+
+  <section class="panel" id="liveCtl">
+    <div class="row">
+      <label for="distRange">물체까지 거리</label>
+      <output id="distOut">5.0 m</output>
+    </div>
+    <input type="range" id="distRange" min="0.3" max="20" step="0.1" value="5">
+    <div class="presets" id="distPresets">
+      <button data-d="0.5">0.5m</button><button data-d="1">1m</button>
+      <button data-d="3">3m</button><button data-d="5" class="on">5m</button>
+      <button data-d="10">10m</button>
+    </div>
+
+    <div class="row">
+      <label for="fovRange">수평 화각 (FOV)</label>
+      <output id="fovOut">62°</output>
+    </div>
+    <input type="range" id="fovRange" min="40" max="100" step="1" value="62">
+
+    <div class="row">
+      <label for="sensRange">감지 민감도</label>
+      <output id="sensOut">중간</output>
+    </div>
+    <input type="range" id="sensRange" min="1" max="10" step="1" value="5">
+    <p class="tip">휴대폰을 물체 진행 방향과 <b>수직</b>으로 두고, 거리를 입력한 뒤 흔들리지 않게 고정하세요.</p>
+  </section>
+
+  <section class="panel hidden" id="gateCtl">
+    <div class="row">
+      <label for="gateRange">A ↔ B 실제 거리</label>
+      <output id="gateOut">3.0 m</output>
+    </div>
+    <input type="range" id="gateRange" min="0.3" max="30" step="0.1" value="3">
+    <div class="presets" id="gatePresets">
+      <button data-g="1">1m</button><button data-g="2">2m</button>
+      <button data-g="3" class="on">3m</button><button data-g="5">5m</button>
+      <button data-g="10">10m</button>
+    </div>
+    <div class="grid2">
+      <div class="mini"><span>A 선 위치</span><b id="gateAOut">30%</b></div>
+      <div class="mini"><span>B 선 위치</span><b id="gateBOut">70%</b></div>
+    </div>
+    <p class="tip">화면 위 <b>A</b>·<b>B</b> 선을 좌우로 끌어 옮기세요. 줄자로 잰 <b>A~B 거리</b>만 정확하면 화각·거리 오차 없이 잽니다. 물체가 A를 지난 순간부터 B를 지난 순간까지를 자동으로 재요.</p>
+  </section>
+
+  <section class="records">
+    <div class="rec-head">
+      <b>측정 기록</b>
+      <span class="count" id="recCount">0</span>
+      <button class="ghost" id="btnSave">＋ 지금 저장</button>
+      <button class="ghost danger" id="btnClear">비우기</button>
+    </div>
+    <ul class="rec-list" id="recList">
+      <li class="empty">아직 기록이 없어요. 물체를 비추면 자동으로 최고 속력이 쌓입니다.</li>
+    </ul>
+  </section>
+
+  <footer class="foot">
+    <span id="srcInfo">카메라 · 1280×720</span>
+    <span class="dot">·</span>
+    <span>화각 62° · 거리 5m 기준</span>
+  </footer>
+</div>
+
+<script src="/engine.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+{
+  "name": "speed-cam-online",
+  "version": "1.0.0",
+  "private": true,
+  "description": "카메라로 움직이는 물체의 속력을 실시간으로 재는 웹 스피드건 — 실시간 추적 + 구간 통과 정밀 측정 (km/h · m/s)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node test/unit.js && node test/api.js",
+    "test:unit": "node test/unit.js",
+    "test:api": "node test/api.js",
+    "test:mobile": "node test/mobile.js",
+    "test:live": "node test/live.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "speed",
+    "speedgun",
+    "camera",
+    "getUserMedia",
+    "motion-detection",
+    "canvas",
+    "mobile",
+    "korean"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
