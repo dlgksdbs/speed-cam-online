@@ -1,8 +1,8 @@
 {
   "name": "speed-cam-online",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "카메라로 움직이는 물체의 속력을 실시간으로 재는 웹 스피드건 — 실시간 추적 + 구간 통과 정밀 측정 (km/h · m/s)",
+  "description": "카메라로 움직이는 물체의 속력을 실시간으로 재는 웹 스피드건 — 실시간 추적 + 구간 통과 정밀 측정 + 폰 기울기 거리 재기 (km/h · m/s)",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",

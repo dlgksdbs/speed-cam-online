@@ -181,6 +181,77 @@ ok('px→m 변환이 소스 해상도 기준으로 일관적', () => {
   near(s.kmh, 25.35, 0.2, 'kmh');
 });
 
+console.log('\n[6] 기울기 거리 재기 (AR 자 원리)');
+ok('폰을 수직 아래로: 0° / 정면: 90° / 45°', () => {
+  near(E.tiltFromOrientation(0, 0), 0, 0.01, '0°');
+  near(E.tiltFromOrientation(90, 0), 90, 0.01, '90°');
+  near(E.tiltFromOrientation(45, 0), 45, 0.01, '45°');
+  near(E.tiltFromOrientation(-60, 0), 60, 0.01, '뒤로 젖힘도 절대 각');
+});
+ok('좌우로 기울면(gamma) 그만큼 더 아래를 본다', () => {
+  near(E.tiltFromOrientation(60, 30), 64.34, 0.1, 'beta60·gamma30');
+  near(E.tiltFromOrientation(90, 90), 90, 0.01, '가로로 누움');
+});
+ok('센서 값이 없으면 null', () => {
+  assert.strictEqual(E.tiltFromOrientation(null, 0), null);
+  assert.strictEqual(E.tiltFromOrientation(10, undefined), null);
+});
+ok('d = h · tan(beta) — 1.4m 폰을 45° 내리면 1.4m', () => {
+  const r = E.tiltDistance({ heightM: 1.4, tiltDeg: 45 });
+  assert.strictEqual(r.ok, true);
+  near(r.meters, 1.4, 0.001, '45°');
+});
+ok('60° → 2.42m / 30° → 0.81m', () => {
+  near(E.tiltDistance({ heightM: 1.4, tiltDeg: 60 }).meters, 2.4249, 0.002, '60°');
+  near(E.tiltDistance({ heightM: 1.4, tiltDeg: 30 }).meters, 0.8083, 0.002, '30°');
+});
+ok('85° 이상 수평 → 적용하지 않고 안내(too_level)', () => {
+  const r = E.tiltDistance({ heightM: 1.4, tiltDeg: 86 });
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'too_level');
+});
+ok('발밑(2°)은 최소 0.3m 로 (too_down)', () => {
+  const r = E.tiltDistance({ heightM: 1.4, tiltDeg: 2 });
+  assert.strictEqual(r.ok, true);
+  near(r.meters, 0.3, 0.0001, '최소 클램프');
+  assert.strictEqual(r.reason, 'too_down');
+});
+ok('최대 거리를 넘으면 잘라 낸다 (clamped)', () => {
+  const r = E.tiltDistance({ heightM: 1.4, tiltDeg: 80, maxM: 5 });
+  assert.strictEqual(r.ok, true);
+  near(r.meters, 5, 0.0001, '최대 클램프');
+  assert.strictEqual(r.reason, 'clamped');
+  // 기본 상한 30m 는 폰 높이 2.5m·85°(28.6m) 안에서 닿지 않는다
+  near(E.tiltDistance({ heightM: 2.5, tiltDeg: 85 - 0.01 }).meters, 28.6, 0.2, '2.5m·85°');
+});
+ok('폰 높이가 없으면 계산하지 않는다', () => {
+  assert.strictEqual(E.tiltDistance({ heightM: 0, tiltDeg: 45 }).reason, 'height');
+  assert.strictEqual(E.tiltDistance({ heightM: 1.4, tiltDeg: null }).reason, 'no_sensor');
+});
+ok('방위각 차이 0~180도로 정규화', () => {
+  near(E.normalizeYawDelta(350, 10), 20, 0.001, '350→10');
+  near(E.normalizeYawDelta(10, 350), 20, 0.001, '10→350');
+  near(E.normalizeYawDelta(0, 180), 180, 0.001, '180');
+  assert.strictEqual(E.normalizeYawDelta(null, 10), null);
+});
+ok('코사인 법칙: 3m·3m·60° → 3.0m (정삼각형)', () => {
+  const r = E.spanDistance({ d1: 3, d2: 3, yawDeltaDeg: 60 });
+  assert.strictEqual(r.mode, 'cosine');
+  near(r.meters, 3, 0.001, '정삼각형');
+});
+ok('코사인 법칙: 3m·4m·90° → 5.0m', () => {
+  near(E.spanDistance({ d1: 3, d2: 4, yawDeltaDeg: 90 }).meters, 5, 0.001, '직각');
+});
+ok('같은 방향(0°) 3m·4m → 1.0m', () => {
+  near(E.spanDistance({ d1: 3, d2: 4, yawDeltaDeg: 0 }).meters, 1, 0.001, '차이');
+});
+ok('방위각을 못 읽으면 |d2-d1| 로 대신 (diff)', () => {
+  const r = E.spanDistance({ d1: 3, d2: 4, yawDeltaDeg: null });
+  assert.strictEqual(r.mode, 'diff');
+  near(r.meters, 1, 0.001, '차이');
+  assert.strictEqual(E.spanDistance({ d1: 0, d2: 4 }).ok, false);
+});
+
 console.log('\n────────────────────────────────────────');
 if (fails.length) {
   console.error('실패 ' + fails.length + '건 / 통과 ' + pass + '건');

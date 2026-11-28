@@ -5,7 +5,7 @@
    - Detector  : 연속 프레임 차이(프레임 디퍼런스) + 임계값 + 연결 영역(blob)
    - Tracker   : blob 중심점을 따라가며 EMA 로 스무딩한 픽셀 속도(px/s) 계산
    - Gate      : 화면 위 A선 → B선 통과 시각을 선형 보간해 정확한 구간 속력 계산
-   - 순수 함수 : px↔m 변환 (거리 m + 수평 화각 FOV)
+   - 순수 함수 : px↔m 변환 (거리 m + 수평 화각 FOV), 기울기 거리(d = h·tan)·코사인 법칙
    브라우저에서는 window.SpeedEngine, Node(테스트)에서는 module.exports 로 쓰인다.
    ============================================================================= */
 (function (root, factory) {
@@ -316,6 +316,87 @@
     return true;
   };
 
+  /* --------------------------------------------------------- 기울기 거리 재기 */
+
+  /*
+   * 폰을 세로로 들고 바닥 한 점을 조준하면, 폰 높이 h·아래로 기울인 각도 beta 로
+   * 바닥까지의 거리를 삼각비로 얻는다.  d = h * tan(beta)
+   *   beta = 0°  → 발밑(수직 아래)
+   *   beta = 90° → 수평 정면(바닥과 만나지 않음)
+   * DeviceOrientation 의 beta(앞뒤)·gamma(좌우) 만으로 구하기 때문에 화면을
+   * 세로로 들든 가로로 들든 같은 값이 나온다. (카메라 시선 = 폰의 -z)
+   */
+  function deg2rad(d) { return (d * Math.PI) / 180; }
+  function rad2deg(r) { return (r * 180) / Math.PI; }
+  function isNum(v) { return typeof v === 'number' && isFinite(v); }
+
+  /**
+   * 폰 카메라가 '수직 아래'에서 몇 도 꺾였는지 (0=발밑, 90=수평, >90=하늘)
+   *   cos(angle) = cos(beta) * cos(gamma)
+   * @returns {number|null} 0~180 (값이 없으면 null)
+   */
+  function tiltFromOrientation(beta, gamma) {
+    if (!isNum(beta) || !isNum(gamma)) return null;
+    const c = Math.cos(deg2rad(beta)) * Math.cos(deg2rad(gamma));
+    return rad2deg(Math.acos(Math.max(-1, Math.min(1, c))));
+  }
+
+  /**
+   * 기울기 → 바닥까지 거리(m)
+   * @param {object} opts { heightM, tiltDeg, minM=0.3, maxM=30, maxTiltDeg=85, minTiltDeg=4 }
+   * @returns {{ok:boolean, meters:number, raw:number, reason:string|null}}
+   *   reason: 'height' | 'no_sensor' | 'too_level' | 'too_down' | 'clamped'
+   */
+  function tiltDistance(opts) {
+    opts = opts || {};
+    const h = opts.heightM;
+    const tilt = opts.tiltDeg;
+    const minM = opts.minM == null ? 0.3 : opts.minM;
+    const maxM = opts.maxM == null ? 30 : opts.maxM;
+    const maxTilt = opts.maxTiltDeg == null ? 85 : opts.maxTiltDeg;
+    const minTilt = opts.minTiltDeg == null ? 4 : opts.minTiltDeg;
+    if (!(h > 0)) return { ok: false, meters: 0, raw: 0, reason: 'height' };
+    if (!isNum(tilt)) return { ok: false, meters: 0, raw: 0, reason: 'no_sensor' };
+    if (tilt >= maxTilt) {
+      // 수평에 가까우면 tan 가 폭발한다 → 거리 대신 안내
+      return { ok: false, meters: 0, raw: h * Math.tan(deg2rad(Math.min(tilt, 89.5))), reason: 'too_level' };
+    }
+    const t = tilt < 0 ? 0 : tilt;
+    const raw = h * Math.tan(deg2rad(t));
+    const meters = Math.max(minM, Math.min(maxM, raw));
+    let reason = null;
+    if (t < minTilt) reason = 'too_down';
+    else if (meters !== raw) reason = 'clamped';
+    return { ok: true, meters: meters, raw: raw, reason: reason };
+  }
+
+  /** 두 방위각(alpha)의 차이를 0~180도로 (방향 무관) */
+  function normalizeYawDelta(a, b) {
+    if (!isNum(a) || !isNum(b)) return null;
+    let d = ((b - a) % 360 + 540) % 360 - 180;
+    return Math.abs(d);
+  }
+
+  /**
+   * 한 자리에서 A·B 두 바닥 점을 각각 조준해 잰 거리 d1·d2 와 방위각 차이로
+   * 두 점 사이 실제 거리 (코사인 법칙)
+   *   AB = sqrt(d1^2 + d2^2 - 2*d1*d2*cos(Δyaw))
+   * 방위각을 못 읽으면 같은 방향으로 잰 것으로 보고 |d2-d1| 로 대신한다.
+   * @returns {{ok:boolean, meters:number, mode:'cosine'|'diff'|'none'}}
+   */
+  function spanDistance(opts) {
+    opts = opts || {};
+    const d1 = opts.d1, d2 = opts.d2;
+    if (!(d1 > 0) || !(d2 > 0)) return { ok: false, meters: 0, mode: 'none' };
+    const yaw = opts.yawDeltaDeg;
+    if (!isNum(yaw)) {
+      return { ok: true, meters: Math.abs(d2 - d1), mode: 'diff' };
+    }
+    const y = Math.min(180, Math.abs(yaw));
+    const m2 = d1 * d1 + d2 * d2 - 2 * d1 * d2 * Math.cos(deg2rad(y));
+    return { ok: true, meters: Math.sqrt(Math.max(0, m2)), mode: 'cosine' };
+  }
+
   /* ---------------------------------------------------------------------- Gate */
 
   /**
@@ -417,6 +498,13 @@
     worldWidthAt: worldWidthAt,
     pxPerMeter: pxPerMeter,
     toSpeeds: toSpeeds,
+    deg2rad: deg2rad,
+    rad2deg: rad2deg,
+    isNum: isNum,
+    tiltFromOrientation: tiltFromOrientation,
+    tiltDistance: tiltDistance,
+    normalizeYawDelta: normalizeYawDelta,
+    spanDistance: spanDistance,
     grayFromRgba: grayFromRgba,
     diffMask: diffMask,
     blobs: blobs,

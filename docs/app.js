@@ -1,5 +1,5 @@
 /* =============================================================================
-   SPEED CAM · 카메라 속력 측정기 (UI · 카메라 · 데모 · 기록)
+   SPEED CAM · 카메라 속력 측정기 (UI · 카메라 · 데모 · 기록 · 📏 기울기 거리 재기)
    ============================================================================= */
 (function () {
   'use strict';
@@ -28,7 +28,8 @@
     fileUrl: null,
     lastPeakRec: 0,
     gateState: 'idle',
-    gateResult: null
+    gateResult: null,
+    height: 1.4
   };
 
   const el = {
@@ -39,7 +40,13 @@
     modeSeg: $('modeSeg'), liveCtl: $('liveCtl'), gateCtl: $('gateCtl'),
     gateTip: $('gateTip'), recList: $('recList'), recCount: $('recCount'),
     gateAOut: $('gateAOut'), gateBOut: $('gateBOut'), srcInfo: $('srcInfo'),
-    fileInput: $('fileInput'), btnSound: $('btnSound'), btnFlip: $('btnFlip')
+    fileInput: $('fileInput'), btnSound: $('btnSound'), btnFlip: $('btnFlip'),
+    measHud: $('measHud'), measureCtl: $('measureCtl'), mAngle: $('mAngle'),
+    mDist: $('mDist'), mDistNote: $('mDistNote'), mStep: $('mStep'),
+    mSensorBadge: $('mSensorBadge'), mGuide: $('mGuide'), mSpanNote: $('mSpanNote'),
+    mHeightOut: $('mHeightOut'), mSim: $('mSim'), btnMeasSim: $('btnMeasSim'),
+    btnMeasApply: $('btnMeasApply'), btnMeasCaptureA: $('btnMeasCaptureA'),
+    btnMeasCaptureB: $('btnMeasCaptureB'), btnMeasApplySingle: $('btnMeasApplySingle')
   };
 
   /* ------------------------------------------------------------- 작업 캔버스 */
@@ -95,13 +102,16 @@
       if (d && Array.isArray(d.records)) state.records = d.records.slice(0, 60);
       if (d && typeof d.peak === 'number') state.peak = d.peak;
       if (d && typeof d.sound === 'boolean') state.sound = d.sound;
+      if (d && typeof d.height === 'number' && d.height > 0) state.height = d.height;
+      if (d && typeof d.zero === 'number' && isFinite(d.zero)) meas.zero = d.zero;
     } catch (e) { /* ignore */ }
   }
   state.records = [];
   function saveStore() {
     try {
       localStorage.setItem(STORE_KEY, JSON.stringify({
-        records: state.records.slice(0, 60), peak: state.peak, sound: state.sound
+        records: state.records.slice(0, 60), peak: state.peak, sound: state.sound,
+        height: state.height, zero: meas.zero
       }));
     } catch (e) { /* ignore */ }
   }
@@ -187,6 +197,7 @@
     const ctx = el.overlay.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, box.w, box.h);
+    if (meas.open) { drawMeasure(ctx, box); return; }
     const map = mapper(box.w, box.h);
 
     // 구간 통과 선
@@ -318,6 +329,382 @@
     ctx.textAlign = 'center';
     ctx.fillText('움직이는 물체를 비춰 주세요', box.w / 2, box.h - 46);
     ctx.textAlign = 'left';
+  }
+
+  /* ============================================================ 📏 거리 재기 */
+  /* 폰 기울기(DeviceOrientation)로 바닥 한 점까지 거리를 재는 측정기.
+     d = h · tan(내림각).  구간 통과 모드에서는 A·B 두 점을 찍어
+     코사인 법칙으로 A↔B 실제 거리를 계산한다. */
+
+  const orient = {
+    beta: null, gamma: null, alpha: null, tilt: null,
+    at: 0, absolute: false, events: 0
+  };
+  let orientPermission = 'unknown';   // unknown | granted | denied | unsupported
+
+  function onOrientation(e) {
+    if (!e) return;
+    if (!e.absolute && orient.absolute) return;   // 절대 방위 센서를 우선
+    if (e.beta == null && e.gamma == null) return;
+    orient.beta = e.beta;
+    orient.gamma = e.gamma;
+    orient.alpha = e.alpha;
+    orient.absolute = !!e.absolute;
+    orient.tilt = E.tiltFromOrientation(e.beta, e.gamma);
+    orient.at = performance.now();
+    orient.events++;
+  }
+  window.addEventListener('deviceorientationabsolute', onOrientation, true);
+  window.addEventListener('deviceorientation', onOrientation, true);
+
+  /** iOS 는 권한 허용 뒤에 리스너를 다시 붙여야 이벤트가 온다 */
+  function rebindOrientation() {
+    window.removeEventListener('deviceorientationabsolute', onOrientation, true);
+    window.removeEventListener('deviceorientation', onOrientation, true);
+    window.addEventListener('deviceorientationabsolute', onOrientation, true);
+    window.addEventListener('deviceorientation', onOrientation, true);
+  }
+
+  /** iOS 13+ Safari: 사용자 제스처 안에서만 센서 권한을 물어볼 수 있다 */
+  function requestOrientation() {
+    const D = window.DeviceOrientationEvent;
+    if (!D) { orientPermission = 'unsupported'; return Promise.resolve('unsupported'); }
+    if (typeof D.requestPermission === 'function') {
+      return D.requestPermission().then(function (r) {
+        orientPermission = r === 'granted' ? 'granted' : 'denied';
+        if (orientPermission === 'granted') rebindOrientation();
+        return orientPermission;
+      }).catch(function () {
+        orientPermission = 'denied';
+        return 'denied';
+      });
+    }
+    orientPermission = 'granted';
+    return Promise.resolve('granted');
+  }
+
+  const meas = {
+    open: false,
+    kind: 'live',     // live | gate
+    step: 'single',   // single | a | b | ready
+    height: 1.4,
+    zero: 0,          // 영점 보정 오프셋(도)
+    sim: false,
+    simDeg: 60,
+    a: null, b: null, span: null,
+    reading: null
+  };
+
+  const REASON_TEXT = {
+    no_sensor: '센서 값 없음 · 시뮬레이션 켜기',
+    too_level: '조금 더 아래 바닥을 조준하세요',
+    too_down: '발밑이에요 · 조금 앞 바닥을 조준하세요',
+    clamped: '너무 멀어요 (최대 30m)',
+    height: '폰 높이를 입력하세요'
+  };
+
+  /** 지금 폰이 가리키는 내림각(수직 아래 0°) */
+  function liveTilt() {
+    if (meas.sim) return { deg: meas.simDeg, source: 'sim' };
+    if (orient.tilt == null) {
+      return { deg: null, source: orientPermission === 'denied' ? 'denied' : 'none' };
+    }
+    if (performance.now() - orient.at > 1500) return { deg: null, source: 'stale' };
+    return { deg: clamp(orient.tilt + meas.zero, 0, 180), source: 'sensor' };
+  }
+
+  function measReading() {
+    const t = liveTilt();
+    const dist = t.deg == null
+      ? { ok: false, meters: 0, raw: 0, reason: 'no_sensor' }
+      : E.tiltDistance({ heightM: meas.height, tiltDeg: t.deg });
+    return { deg: t.deg, dist: dist, source: t.source };
+  }
+
+  function fmtMeters(m) {
+    if (!(m > 0)) return '0.0';
+    return m >= 10 ? m.toFixed(1) : m.toFixed(2);
+  }
+
+  function updateMeasure() {
+    if (!meas.open) return;
+    const r = measReading();
+    meas.reading = r;
+    el.mAngle.textContent = r.deg == null ? '--' : String(Math.round(r.deg));
+    if (r.dist.ok) {
+      el.mDist.textContent = fmtMeters(r.dist.meters);
+      el.mDistNote.textContent = REASON_TEXT[r.dist.reason] || '이 거리로 적용할 수 있어요';
+      el.mDistNote.className = 'mh-note' + (r.dist.reason ? ' warn' : ' good');
+    } else {
+      el.mDist.textContent = '--';
+      el.mDistNote.textContent = REASON_TEXT[r.dist.reason] || '조준 중';
+      el.mDistNote.className = 'mh-note warn';
+    }
+    // 센서 상태 배지
+    let badge = '센서 없음 · 시뮬레이션';
+    let cls = 'warn';
+    if (r.source === 'sensor') { badge = '센서 연결됨'; cls = 'on'; }
+    else if (r.source === 'sim') { badge = '시뮬레이션'; cls = 'on'; }
+    else if (r.source === 'denied') { badge = '센서 권한 거부'; }
+    else if (r.source === 'stale') { badge = '센서 값 멈춤'; }
+    if (el.mSensorBadge.textContent !== badge) el.mSensorBadge.textContent = badge;
+    if (el.mSensorBadge.className !== 'mbadge ' + cls) el.mSensorBadge.className = 'mbadge ' + cls;
+  }
+
+  function setMeasureHeight(h, silent) {
+    const v = clamp(Number(h) || 1.4, 0.3, 2.5);
+    meas.height = Math.round(v * 100) / 100;
+    state.height = meas.height;
+    el.mHeightOut.textContent = meas.height + ' m';
+    $('mHeight').value = String(meas.height);
+    document.querySelectorAll('#mHeightPresets button').forEach(function (b) {
+      b.classList.toggle('on', Math.abs(parseFloat(b.dataset.h) - meas.height) < 0.001);
+    });
+    if (!silent) { saveStore(); updateMeasure(); }
+  }
+
+  function setSim(on) {
+    meas.sim = !!on;
+    el.btnMeasSim.classList.toggle('on', meas.sim);
+    el.btnMeasSim.setAttribute('aria-checked', meas.sim ? 'true' : 'false');
+    el.btnMeasSim.textContent = meas.sim ? '켜짐' : '꺼짐';
+    el.mSim.classList.toggle('hidden', !meas.sim);
+    if (meas.sim) el.mSim.value = String(meas.simDeg);
+    updateMeasure();
+  }
+
+  function syncMeasureUI() {
+    const gate = meas.kind === 'gate';
+    el.btnMeasCaptureA.classList.toggle('hidden', !gate || meas.step !== 'a');
+    el.btnMeasCaptureB.classList.toggle('hidden', !gate || meas.step !== 'b');
+    el.btnMeasApplySingle.classList.toggle('hidden', !gate || meas.step !== 'ready');
+    el.btnMeasApply.classList.toggle('hidden', gate && meas.step !== 'ready');
+
+    let guide = '폰을 <b>세로로 들고</b> 바닥 한 점을 화면 중앙 <b>+</b> 에 맞추세요.';
+    let note = '';
+    let noteShown = false;
+    let stepTxt = '';
+
+    if (!gate) {
+      el.btnMeasApply.textContent = '✅ 이 거리로 적용';
+      stepTxt = '바닥 한 점을 ＋에 맞추고 [적용]';
+    } else if (meas.step === 'a') {
+      stepTxt = '① A 지점 바닥을 ＋에 맞추고 [A 찍기]';
+      guide = 'A 지점 바닥을 조준해 <b>A 찍기</b>. 폰을 B 쪽으로 돌려 B 지점을 찍으면 두 점 사이 거리를 계산합니다.';
+    } else if (meas.step === 'b') {
+      stepTxt = '② 폰을 B 쪽으로 돌려 B 지점 조준';
+      guide = '폰을 <b>B 지점 쪽으로 돌려</b> 바닥을 ＋에 맞추고 <b>B 찍기</b>.';
+      note = '① A ' + fmtMeters(meas.a.meters) + 'm 찍음';
+      noteShown = true;
+    } else if (meas.step === 'ready' && meas.span) {
+      stepTxt = 'A↔B ' + meas.span.meters.toFixed(1) + 'm 계산됨';
+      el.btnMeasApply.textContent = '✅ A↔B ' + meas.span.meters.toFixed(1) + 'm 적용';
+      el.btnMeasApplySingle.textContent = '② ' + fmtMeters(meas.b.meters) + 'm 만 적용';
+      guide = meas.span.mode === 'cosine'
+        ? '두 점 거리와 방위각 차이로 계산했어요. 맞으면 <b>적용</b>.'
+        : '방위각을 못 읽어 두 거리의 <b>차이</b>로 계산했어요. 폰을 돌려 잰 게 아니라면 다시 찍으세요.';
+      note = '① ' + fmtMeters(meas.a.meters) + 'm · ② ' + fmtMeters(meas.b.meters) + 'm' +
+        (meas.span.yawDelta == null ? ' · 방위각 없음' : ' · 방위 ' + Math.round(meas.span.yawDelta) + '°') +
+        ' → ' + meas.span.meters.toFixed(1) + 'm';
+      noteShown = true;
+    }
+    if (meas.zero) guide += ' · 영점 보정 ' + (meas.zero > 0 ? '+' : '') + meas.zero.toFixed(1) + '°';
+    if (el.mGuide.innerHTML !== guide) el.mGuide.innerHTML = guide;
+    if (el.mStep.textContent !== stepTxt) el.mStep.textContent = stepTxt;
+    el.mSpanNote.classList.toggle('hidden', !noteShown);
+    if (noteShown && el.mSpanNote.textContent !== note) el.mSpanNote.textContent = note;
+  }
+
+  async function openMeasure(kind) {
+    const next = kind || (state.mode === 'gate' ? 'gate' : 'live');
+    meas.kind = next;
+    meas.open = true;
+    meas.a = null;
+    meas.b = null;
+    meas.span = null;
+    meas.step = next === 'gate' ? 'a' : 'single';
+    el.stage.classList.add('measuring');
+    el.measHud.classList.remove('hidden');
+    el.measureCtl.classList.remove('hidden');
+    el.liveCtl.classList.add('hidden');
+    el.gateCtl.classList.add('hidden');
+    setMeasureHeight(meas.height, true);
+    syncMeasureUI();
+    startLoop();
+    updateMeasure();
+    const perm = await requestOrientation();
+    if (perm === 'denied') toast('센서 권한이 거부됐어요 — 시뮬레이션으로 확인할 수 있어요');
+    // 센서가 아예 없으면(데스크탑·권한 거부) 시뮬레이션을 켜 준다
+    setTimeout(function () {
+      if (meas.open && !meas.sim && orient.tilt == null) {
+        setSim(true);
+        toast('센서 값을 받지 못했어요 — 각도 시뮬레이션을 켰습니다');
+      }
+    }, 1300);
+  }
+
+  function closeMeasure() {
+    meas.open = false;
+    el.stage.classList.remove('measuring');
+    el.measHud.classList.add('hidden');
+    el.measureCtl.classList.add('hidden');
+    el.liveCtl.classList.toggle('hidden', state.mode !== 'live');
+    el.gateCtl.classList.toggle('hidden', state.mode !== 'gate');
+    el.mSim.classList.add('hidden');
+    updateReadout();
+    drawOverlay(performance.now());
+    if (!currentSource()) stopLoop();
+  }
+
+  function applyGateMeters(m) {
+    const v = clamp(Math.round(m * 10) / 10, 0.3, 30);
+    setGateMeters(v);
+    return v;
+  }
+
+  function applyMeasure() {
+    const r = meas.reading || measReading();
+    if (meas.kind === 'live') {
+      if (!r.dist || !r.dist.ok) { toast(REASON_TEXT[r.dist && r.dist.reason] || '거리를 읽지 못했어요'); return false; }
+      const v = clamp(Math.round(r.dist.meters * 10) / 10, 0.3, 20);
+      setDistance(v);
+      toast('물체까지 거리 ' + v.toFixed(1) + 'm 로 적용');
+      closeMeasure();
+      return true;
+    }
+    if (meas.step === 'ready' && meas.span && meas.span.ok) {
+      const v = applyGateMeters(meas.span.meters);
+      toast('A↔B ' + v.toFixed(1) + 'm 로 적용');
+      closeMeasure();
+      return true;
+    }
+    toast('먼저 A 지점과 B 지점을 찍어 주세요');
+    return false;
+  }
+
+  function applySingle() {
+    if (meas.kind !== 'gate' || !meas.b) { toast('먼저 B 지점을 찍어 주세요'); return false; }
+    const v = applyGateMeters(meas.b.meters);
+    toast('A↔B 거리를 ' + v.toFixed(1) + 'm 로 적용');
+    closeMeasure();
+    return true;
+  }
+
+  function capturePoint(which) {
+    const r = measReading();
+    if (!r.dist || !r.dist.ok) { toast(REASON_TEXT[r.dist && r.dist.reason] || '거리를 읽지 못했어요'); return null; }
+    const pt = {
+      meters: r.dist.meters,
+      tilt: r.deg,
+      alpha: typeof orient.alpha === 'number' && isFinite(orient.alpha) ? orient.alpha : null
+    };
+    if (which === 'a') {
+      meas.a = pt;
+      meas.b = null;
+      meas.span = null;
+      meas.step = 'b';
+    } else {
+      if (!meas.a) { meas.a = null; meas.step = 'a'; toast('먼저 A 지점을 찍어 주세요'); return null; }
+      meas.b = pt;
+      const yawDelta = (meas.a.alpha != null && meas.b.alpha != null)
+        ? E.normalizeYawDelta(meas.a.alpha, meas.b.alpha) : null;
+      meas.span = E.spanDistance({ d1: meas.a.meters, d2: meas.b.meters, yawDeltaDeg: yawDelta });
+      meas.span.yawDelta = yawDelta;
+      meas.step = 'ready';
+    }
+    syncMeasureUI();
+    updateMeasure();
+    return pt;
+  }
+
+  function resetMeasurePoints() {
+    meas.a = null; meas.b = null; meas.span = null;
+    meas.step = meas.kind === 'gate' ? 'a' : 'single';
+    syncMeasureUI();
+    updateMeasure();
+    toast(meas.kind === 'gate' ? 'A 지점부터 다시 찍으세요' : '다시 조준하세요');
+  }
+
+  function zeroCalibrate() {
+    if (meas.sim) { toast('시뮬레이션에서는 영점이 필요 없어요'); return; }
+    if (orient.tilt == null) { toast('센서 값을 받지 못했어요'); return; }
+    meas.zero = Math.round((90 - orient.tilt) * 10) / 10;
+    saveStore();
+    syncMeasureUI();
+    updateMeasure();
+    toast(meas.zero === 0 ? '영점 OK (오프셋 0°)' : '수직 영점 보정 ' + (meas.zero > 0 ? '+' : '') + meas.zero + '°');
+  }
+
+  function drawMeasure(ctx, box) {
+    const cx = box.w / 2, cy = box.h / 2;
+    const reading = meas.reading;
+    const good = !!(reading && reading.dist && reading.dist.ok);
+    const col = good ? 'rgba(56,224,200,.95)' : 'rgba(255,204,51,.92)';
+
+    // 뷰파인더 느낌의 비네트
+    const rad = Math.min(box.w, box.h) * 0.30;
+    const g = ctx.createRadialGradient(cx, cy, rad * 0.6, cx, cy, rad * 1.7);
+    g.addColorStop(0, 'rgba(0,0,0,0)');
+    g.addColorStop(1, 'rgba(0,0,0,.42)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, box.w, box.h);
+
+    // 조준 원
+    ctx.strokeStyle = 'rgba(230,240,255,.30)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad * 0.62, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = good ? 'rgba(56,224,200,.28)' : 'rgba(255,204,51,.22)';
+    ctx.setLineDash([3, 5]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 십자 조준점 (+)
+    const s = Math.min(30, box.w * 0.09);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx - s, cy); ctx.lineTo(cx - 6, cy);
+    ctx.moveTo(cx + 6, cy); ctx.lineTo(cx + s, cy);
+    ctx.moveTo(cx, cy - s); ctx.lineTo(cx, cy - 6);
+    ctx.moveTo(cx, cy + 6); ctx.lineTo(cx, cy + s);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.fill();
+
+    // 바닥 기준 표시 (아래쪽 작은 삼각 눈금)
+    ctx.beginPath();
+    ctx.moveTo(cx - 5, box.h - 62);
+    ctx.lineTo(cx + 5, box.h - 62);
+    ctx.lineTo(cx, box.h - 54);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(255,255,255,.22)';
+    ctx.fill();
+
+    // 찍은 지점 표시
+    if (meas.kind === 'gate') {
+      const marks = [['A', meas.a], ['B', meas.b]];
+      let mx = cx - 26;
+      marks.forEach(function (mk) {
+        if (!mk[1]) return;
+        const label = mk[0] + ' ' + fmtMeters(mk[1].meters) + 'm';
+        ctx.font = '700 9px ui-monospace, monospace';
+        const tw = ctx.measureText(label).width + 10;
+        ctx.fillStyle = 'rgba(6,10,14,.82)';
+        ctx.beginPath();
+        if (ctx.roundRect) { ctx.roundRect(mx, cy + 40, tw, 15, 4); ctx.fill(); }
+        else ctx.fillRect(mx, cy + 40, tw, 15);
+        ctx.fillStyle = mk[0] === 'A' ? '#ffcc33' : '#38e0c8';
+        ctx.fillText(label, mx + 5, cy + 51);
+        mx += tw + 6;
+      });
+    }
   }
 
   /* ------------------------------------------------------------------ 데모 씬 */
@@ -580,6 +967,13 @@
   function loop(t) {
     raf = requestAnimationFrame(loop);
     const src = currentSource();
+    if (meas.open) {
+      // 거리 재기 중에는 속력 추적 대신 조준점·거리만 갱신한다
+      updateMeasure();
+      if (src && src.kind === 'demo') demo.render(t);
+      drawOverlay(t);
+      return;
+    }
     if (!src) { drawOverlay(t); return; }
 
     // FPS 계산
@@ -863,6 +1257,28 @@
     toast(k.toFixed(1) + ' km/h 저장');
   });
 
+  /* ------------------------------------------------------- 거리 재기 UI */
+  $('btnMeasureLive').addEventListener('click', function () { openMeasure('live'); });
+  $('btnMeasureGate').addEventListener('click', function () { openMeasure('gate'); });
+  $('btnMeasCancel').addEventListener('click', closeMeasure);
+  $('btnMeasApply').addEventListener('click', applyMeasure);
+  $('btnMeasApplySingle').addEventListener('click', applySingle);
+  $('btnMeasCaptureA').addEventListener('click', function () { capturePoint('a'); });
+  $('btnMeasCaptureB').addEventListener('click', function () { capturePoint('b'); });
+  $('btnMeasRetry').addEventListener('click', resetMeasurePoints);
+  $('btnMeasZero').addEventListener('click', zeroCalibrate);
+  $('btnMeasSim').addEventListener('click', function () { setSim(!meas.sim); });
+  $('mSim').addEventListener('input', function () {
+    meas.simDeg = parseFloat(this.value);
+    if (!meas.sim) setSim(true);
+    updateMeasure();
+  });
+  $('mHeight').addEventListener('input', function () { setMeasureHeight(parseFloat(this.value)); });
+  $('mHeightPresets').addEventListener('click', function (e) {
+    const b = e.target.closest('button');
+    if (b) setMeasureHeight(parseFloat(b.dataset.h));
+  });
+
   // 구간 선 드래그
   let dragLine = null;
   function stageX(evt) {
@@ -914,6 +1330,8 @@
   setFov(state.fov);
   setSens(state.sens);
   setGateMeters(state.gateMeters);
+  setMeasureHeight(state.height, true);
+  setSim(false);
   el.gateAOut.textContent = Math.round(state.gateA * 100) + '%';
   el.gateBOut.textContent = Math.round(state.gateB * 100) + '%';
   syncFooter();
@@ -935,7 +1353,19 @@
     },
     reading: function () {
       return { kmh: state.kmh, mps: state.mps, peak: state.peak, mode: state.mode, gateState: state.gateState };
-    }
+    },
+    measure: meas,
+    orient: orient,
+    openMeasure: openMeasure,
+    closeMeasure: closeMeasure,
+    applyMeasure: applyMeasure,
+    applySingle: applySingle,
+    capturePoint: capturePoint,
+    resetMeasurePoints: resetMeasurePoints,
+    zeroCalibrate: zeroCalibrate,
+    setMeasureHeight: setMeasureHeight,
+    setSim: setSim,
+    measReading: measReading
   };
 
   // 자동으로 카메라를 켜 본다 (거부되면 데모 패널)

@@ -7,10 +7,10 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="description" content="카메라로 움직이는 물체의 속력을 실시간으로 재는 웹 스피드건 — km/h · m/s">
+<meta name="description" content="카메라로 움직이는 물체의 속력을 실시간으로 재는 웹 스피드건 — km/h · m/s · 폰 기울기 거리 재기">
 <title>SPEED CAM · 카메라 속력 측정기</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📷</text></svg>">
-<link rel="stylesheet" href="style.css?v=20261128a">
+<link rel="stylesheet" href="style.css?v=20261128b">
 </head>
 <body>
 <div class="app" id="app">
@@ -46,6 +46,22 @@
       <div class="sub"><b id="mps">0.0</b> m/s<span class="sep">·</span><span id="gateMsg">대기 중</span></div>
     </div>
 
+    <div class="meas-hud hidden" id="measHud">
+      <div class="mh-step" id="mStep">바닥 한 점을 조준하세요</div>
+      <div class="mh-row">
+        <div class="mh-cell">
+          <span>내림각</span>
+          <div class="val"><b id="mAngle">--</b><i>°</i></div>
+        </div>
+        <div class="mh-bar"></div>
+        <div class="mh-cell wide">
+          <span>바닥까지</span>
+          <div class="val"><b id="mDist">--</b><i>m</i></div>
+        </div>
+      </div>
+      <div class="mh-note" id="mDistNote">조준 중</div>
+    </div>
+
     <div class="overlay-msg hidden" id="permPanel">
       <div class="pm-ico">📷</div>
       <h2>카메라를 쓸 수 없어요</h2>
@@ -71,7 +87,10 @@
   <section class="panel" id="liveCtl">
     <div class="row">
       <label for="distRange">물체까지 거리</label>
-      <output id="distOut">5.0 m</output>
+      <div class="row-right">
+        <output id="distOut">5.0 m</output>
+        <button class="btn mini-measure" id="btnMeasureLive" type="button">📏 거리 재기</button>
+      </div>
     </div>
     <input type="range" id="distRange" min="0.3" max="20" step="0.1" value="5">
     <div class="presets" id="distPresets">
@@ -96,7 +115,10 @@
   <section class="panel hidden" id="gateCtl">
     <div class="row">
       <label for="gateRange">A ↔ B 실제 거리</label>
-      <output id="gateOut">3.0 m</output>
+      <div class="row-right">
+        <output id="gateOut">3.0 m</output>
+        <button class="btn mini-measure" id="btnMeasureGate" type="button">📏 거리 재기</button>
+      </div>
     </div>
     <input type="range" id="gateRange" min="0.3" max="30" step="0.1" value="3">
     <div class="presets" id="gatePresets">
@@ -109,6 +131,45 @@
       <div class="mini"><span>B 선 위치</span><b id="gateBOut">70%</b></div>
     </div>
     <p class="tip">화면 위 <b>A</b>·<b>B</b> 선을 좌우로 끌어 옮기세요. 줄자로 잰 <b>A~B 거리</b>만 정확하면 화각·거리 오차 없이 잽니다.</p>
+  </section>
+
+  <section class="panel hidden" id="measureCtl">
+    <div class="meas-head">
+      <b>📏 기울기로 거리 재기</b>
+      <span class="mbadge" id="mSensorBadge">센서 확인 중…</span>
+    </div>
+    <p class="tip" id="mGuide">폰을 <b>세로로 들고</b> 바닥 한 점을 화면 중앙 <b>+</b> 에 맞추세요.</p>
+
+    <div class="row">
+      <label for="mHeight">폰 높이 (바닥 ~ 렌즈)</label>
+      <output id="mHeightOut">1.4 m</output>
+    </div>
+    <input type="range" id="mHeight" min="0.3" max="2.5" step="0.05" value="1.4">
+    <div class="presets" id="mHeightPresets">
+      <button data-h="0.9">0.9m 앉아서</button>
+      <button data-h="1.2">1.2m 가슴</button>
+      <button data-h="1.5">1.5m 눈높이</button>
+    </div>
+
+    <div class="meas-actions">
+      <button class="btn primary hidden" id="btnMeasApply">✅ 이 거리로 적용</button>
+      <button class="btn hidden" id="btnMeasCaptureA">📍 A 지점 찍기</button>
+      <button class="btn hidden" id="btnMeasCaptureB">📍 B 지점 찍기</button>
+      <button class="btn hidden" id="btnMeasApplySingle">② 이 거리만 적용</button>
+    </div>
+    <div class="meas-actions">
+      <button class="btn" id="btnMeasRetry">🔄 다시</button>
+      <button class="btn" id="btnMeasZero">🎯 영점</button>
+      <button class="btn" id="btnMeasCancel">취소</button>
+    </div>
+
+    <p class="tip hidden" id="mSpanNote"></p>
+
+    <div class="row simrow">
+      <label for="mSim">센서 없이 각도 시뮬레이션</label>
+      <button class="switch" id="btnMeasSim" type="button" role="switch" aria-checked="false">꺼짐</button>
+    </div>
+    <input type="range" id="mSim" class="hidden" min="0" max="88" step="1" value="60">
   </section>
 
   <section class="records" id="records">
@@ -127,8 +188,8 @@
     <b>잘 재는 법</b>
     <ul>
       <li>휴대폰을 물체 <b>진행 방향과 수직</b>으로, 흔들리지 않게 고정하세요.</li>
-      <li>거리는 카메라 렌즈에서 <b>물체까지 실제 거리</b>입니다 (줄자로 한 번 재 두면 편해요).</li>
-      <li>가장 정확한 건 <b>구간 통과</b> — A·B 사이 거리만 줄자로 재면 화각·거리 없이도 정확합니다.</li>
+      <li>거리는 카메라 렌즈에서 <b>물체까지 실제 거리</b>입니다. 줄자가 없으면 <b>📏 거리 재기</b>로 재 보세요.</li>
+      <li>가장 정확한 건 <b>구간 통과</b> — A·B 사이 거리만 정확하면 화각·거리 없이도 정확합니다.</li>
     </ul>
   </section>
 
@@ -139,7 +200,7 @@
   </footer>
 </div>
 
-<script src="engine.js?v=20261128a"></script>
-<script src="app.js?v=20261128a"></script>
+<script src="engine.js?v=20261128b"></script>
+<script src="app.js?v=20261128b"></script>
 </body>
 </html>

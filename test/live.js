@@ -113,6 +113,48 @@ function ok(name, cond, extra) {
   ok('구간 통과 자동 측정 (ms·km/h)', g.state === 'done' && g.res && Math.abs(g.res.kmh - expectedKmh) / expectedKmh < 0.15, { g, expectedKmh });
   await shot('03-live-gate.png');
 
+  // 📏 거리 재기 (라이브)
+  await page.evaluate(() => window.SpeedCam.setMode('live'));
+  await page.click('#btnMeasureLive');
+  await sleep(400);
+  const lm = await page.evaluate(() => ({
+    open: window.SpeedCam.measure.open,
+    tall: document.getElementById('stage').classList.contains('measuring'),
+    panel: !document.getElementById('measureCtl').classList.contains('hidden'),
+    crosshair: (function () {
+      const c = document.getElementById('overlay');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      let n = 0;
+      for (let i = 3; i < d.length; i += 4) if (d[i] > 40) n++;
+      return n;
+    })()
+  }));
+  ok('라이브: 📏 거리 재기 오버레이·십자선', lm.open === true && lm.tall && lm.panel && lm.crosshair > 200, lm);
+
+  await page.evaluate(() => {
+    const s = document.getElementById('mSim');
+    s.value = '45';
+    s.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await sleep(250);
+  const lmRead = await page.evaluate(() => ({
+    deg: document.getElementById('mAngle').textContent,
+    dist: window.SpeedCam.measReading().dist.meters,
+    hud: document.getElementById('mDist').textContent
+  }));
+  ok('라이브: 기울기 45° · 1.4m → 1.40m 표시', lmRead.deg === '45' && Math.abs(lmRead.dist - 1.4) < 0.02 && /1\.40/.test(lmRead.hud), lmRead);
+  await shot('05-live-measure.png');
+
+  await page.click('#btnMeasApply');
+  await sleep(300);
+  const lmApply = await page.evaluate(() => ({
+    dist: window.SpeedCam.state.distance,
+    out: document.getElementById('distOut').textContent,
+    closed: window.SpeedCam.measure.open === false
+  }));
+  ok('라이브: 적용 → 거리 1.4m 반영·오버레이 종료',
+    lmApply.dist === 1.4 && /1\.4 m/.test(lmApply.out) && lmApply.closed, lmApply);
+
   ok('콘솔 오류 · pageerror 0', errors.length === 0, errors.slice(0, 6));
 
   const summary = await page.evaluate(() => ({

@@ -258,6 +258,229 @@ function ok(name, cond, extra) {
   });
   ok('A선 드래그로 이동', drag.after < drag.before && drag.out === Math.round(drag.after * 100) + '%', drag);
 
+  /* ------------------------------------------------- 3-B) 📏 거리 재기 */
+  await page.evaluate(() => window.SpeedCam.setMode('live'));
+  await page.click('#btnMeasureLive');
+  await sleep(400);
+  const mOpen = await page.evaluate(() => ({
+    open: window.SpeedCam.measure.open,
+    kind: window.SpeedCam.measure.kind,
+    stageTall: document.getElementById('stage').classList.contains('measuring'),
+    panel: !document.getElementById('measureCtl').classList.contains('hidden'),
+    hud: !document.getElementById('measHud').classList.contains('hidden'),
+    liveHidden: document.getElementById('liveCtl').classList.contains('hidden'),
+    readoutHidden: getComputedStyle(document.querySelector('.readout')).display === 'none',
+    angle: document.getElementById('mAngle').textContent,
+    crosshair: (function () {
+      const c = document.getElementById('overlay');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      let n = 0;
+      for (let i = 3; i < d.length; i += 4) if (d[i] > 40) n++;
+      return n;
+    })(),
+    height: document.getElementById('mHeightOut').textContent
+  }));
+  ok('📏 거리 재기 오버레이 열림 (무대 확장·HUD·십자선)',
+    mOpen.open === true && mOpen.stageTall && mOpen.panel && mOpen.hud && mOpen.liveHidden && mOpen.crosshair > 200, mOpen);
+  ok('측정 중 속력 계기판은 숨김', mOpen.readoutHidden === true, mOpen);
+  ok('폰 높이 기본 1.4m', /1\.4 m/.test(mOpen.height), mOpen.height);
+  await shot('10-measure-live.png');
+
+  // 센서가 없는 헤드리스 환경 → 각도 시뮬레이션이 자동으로 켜진다
+  await sleep(1400);
+  const simAuto = await page.evaluate(() => ({
+    sim: window.SpeedCam.measure.sim,
+    badge: document.getElementById('mSensorBadge').textContent,
+    slider: !document.getElementById('mSim').classList.contains('hidden')
+  }));
+  ok('센서 없음 → 각도 시뮬레이션 자동 켜짐', simAuto.sim === true && simAuto.slider === true && /시뮬/.test(simAuto.badge), simAuto);
+
+  await page.evaluate(() => {
+    const s = document.getElementById('mSim');
+    s.value = '45';
+    s.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await sleep(200);
+  const simRead = await page.evaluate(() => {
+    const r = window.SpeedCam.measReading();
+    return { deg: document.getElementById('mAngle').textContent, dist: r.dist.meters, ok: r.dist.ok,
+      hud: document.getElementById('mDist').textContent };
+  });
+  ok('시뮬레이션 45° · 높이 1.4m → 1.4m', simRead.ok && Math.abs(simRead.dist - 1.4) < 0.02 &&
+    simRead.deg === '45' && /1\.40/.test(simRead.hud), simRead);
+
+  // 실제 센서 이벤트 경로: 가상 기울기 값을 window 로 보낸다
+  await page.evaluate(() => {
+    window.SpeedCam.setSim(false);
+    window.__fireOrient = (beta, gamma, alpha) => window.dispatchEvent(
+      new DeviceOrientationEvent('deviceorientation', { alpha: alpha, beta: beta, gamma: gamma, absolute: true })
+    );
+    window.__fireOrient(60, 0, 30);
+  });
+  await sleep(250);
+  const sensorRead = await page.evaluate(() => {
+    const r = window.SpeedCam.measReading();
+    return { deg: document.getElementById('mAngle').textContent, dist: r.dist.meters, source: r.source,
+      badge: document.getElementById('mSensorBadge').textContent, hud: document.getElementById('mDist').textContent };
+  });
+  ok('가상 센서 beta 60° → 각도 표시', sensorRead.deg === '60' && sensorRead.source === 'sensor', sensorRead);
+  ok('기울기 60° · 폰 1.4m → 2.42m (d = h·tan)',
+    Math.abs(sensorRead.dist - 2.4249) < 0.02 && /2\.42/.test(sensorRead.hud), sensorRead);
+  ok('센서 연결 배지 표시', /센서/.test(sensorRead.badge), sensorRead.badge);
+
+  await page.click('#mHeightPresets button[data-h="1.5"]');
+  await sleep(150);
+  const h15 = await page.evaluate(() => ({
+    h: window.SpeedCam.measure.height,
+    out: document.getElementById('mHeightOut').textContent,
+    dist: window.SpeedCam.measReading().dist.meters
+  }));
+  ok('프리셋 1.5m(눈높이) → 같은 각도에서 거리 2.60m',
+    h15.h === 1.5 && /1\.5 m/.test(h15.out) && Math.abs(h15.dist - 2.598) < 0.02, h15);
+  await page.click('#mHeightPresets button[data-h="0.9"]');
+  await sleep(150);
+  const h09 = await page.evaluate(() => window.SpeedCam.measReading().dist.meters);
+  ok('프리셋 0.9m(앉아서) → 1.56m', Math.abs(h09 - 0.9 * Math.tan(Math.PI / 3)) < 0.02, h09);
+
+  // 85° 이상 수평 → 적용하지 않고 안내
+  await page.evaluate(() => window.__fireOrient(88, 0, 30));
+  await sleep(200);
+  const tooLevel = await page.evaluate(() => {
+    const r = window.SpeedCam.measReading();
+    return { ok: r.dist.ok, reason: r.dist.reason, note: document.getElementById('mDistNote').textContent,
+      dist: document.getElementById('mDist').textContent };
+  });
+  ok('88°(수평에 가까움) → 거리 대신 "조금 더 아래" 안내',
+    tooLevel.ok === false && tooLevel.reason === 'too_level' && /아래/.test(tooLevel.note) && tooLevel.dist === '--', tooLevel);
+
+  // 1.4m 높이 · 60° 로 다시 맞춘 뒤 적용
+  await page.evaluate(() => {
+    window.SpeedCam.setMeasureHeight(1.4);
+    window.__fireOrient(60, 0, 30);
+  });
+  await sleep(200);
+  await page.click('#btnMeasApply');
+  await sleep(300);
+  const applied = await page.evaluate(() => ({
+    dist: window.SpeedCam.state.distance,
+    out: document.getElementById('distOut').textContent,
+    slider: document.getElementById('distRange').value,
+    closed: window.SpeedCam.measure.open === false,
+    panelHidden: document.getElementById('measureCtl').classList.contains('hidden'),
+    liveShown: !document.getElementById('liveCtl').classList.contains('hidden'),
+    foot: document.getElementById('setInfo').textContent
+  }));
+  ok('"이 거리로 적용" → 물체까지 거리 2.4m 반영 + 오버레이 종료',
+    applied.dist === 2.4 && /2\.4 m/.test(applied.out) && applied.slider === '2.4' &&
+    applied.closed && applied.panelHidden && applied.liveShown, applied);
+  ok('하단 설정줄도 2.4m 로 갱신', /2\.4m/.test(applied.foot), applied.foot);
+
+  /* --------------------------------------- 3-C) 구간 통과 A↔B 거리 자동 계산 */
+  await page.evaluate(() => window.SpeedCam.setMode('gate'));
+  await page.click('#btnMeasureGate');
+  await sleep(400);
+  const gateOpen = await page.evaluate(() => ({
+    kind: window.SpeedCam.measure.kind,
+    step: window.SpeedCam.measure.step,
+    captureA: !document.getElementById('btnMeasCaptureA').classList.contains('hidden'),
+    captureB: document.getElementById('btnMeasCaptureB').classList.contains('hidden'),
+    stepTxt: document.getElementById('mStep').textContent
+  }));
+  ok('구간 통과 거리 재기 → A 지점 찍기 단계',
+    gateOpen.kind === 'gate' && gateOpen.step === 'a' && gateOpen.captureA && gateOpen.captureB, gateOpen);
+  await shot('11-measure-gate.png');
+
+  await page.evaluate(() => {
+    window.SpeedCam.setMeasureHeight(1.4);
+    window.__fireOrient(45, 0, 0);
+  });
+  await sleep(160);
+  await page.click('#btnMeasCaptureA');
+  await sleep(200);
+  const capA = await page.evaluate(() => ({
+    step: window.SpeedCam.measure.step,
+    a: window.SpeedCam.measure.a,
+    captureB: !document.getElementById('btnMeasCaptureB').classList.contains('hidden'),
+    note: document.getElementById('mSpanNote').textContent
+  }));
+  ok('A 지점 찍기 → 1.40m 기록, B 단계로',
+    capA.step === 'b' && capA.a && Math.abs(capA.a.meters - 1.4) < 0.02 && capA.captureB && /A 1\.40m/.test(capA.note), capA);
+
+  await page.evaluate(() => window.__fireOrient(60, 0, 40));
+  await sleep(160);
+  await page.click('#btnMeasCaptureB');
+  await sleep(250);
+  const span = await page.evaluate(() => ({
+    step: window.SpeedCam.measure.step,
+    span: window.SpeedCam.measure.span,
+    b: window.SpeedCam.measure.b,
+    note: document.getElementById('mSpanNote').textContent,
+    btn: document.getElementById('btnMeasApply').textContent,
+    single: document.getElementById('btnMeasApplySingle').textContent,
+    stepTxt: document.getElementById('mStep').textContent
+  }));
+  const expectedSpan = Math.sqrt(1.4 * 1.4 + Math.pow(1.4 * Math.tan(Math.PI / 3), 2) -
+    2 * 1.4 * (1.4 * Math.tan(Math.PI / 3)) * Math.cos(40 * Math.PI / 180));
+  ok('방위 40° 차이 → 코사인 법칙으로 A↔B 계산 (' + expectedSpan.toFixed(2) + 'm)',
+    span.step === 'ready' && span.span.mode === 'cosine' && Math.abs(span.span.meters - expectedSpan) < 0.05, span);
+  ok('A↔B 거리·두 지점 요약 표시', /1\.40m/.test(span.note) && /방위 40/.test(span.note) && /A↔B/.test(span.btn), span);
+  ok('단일 거리(②) 적용 버튼도 함께 표시', /②/.test(span.single), span.single);
+  await shot('12-measure-gate-span.png');
+
+  await page.click('#btnMeasApply');
+  await sleep(300);
+  const gateApplied = await page.evaluate(() => ({
+    meters: window.SpeedCam.state.gateMeters,
+    out: document.getElementById('gateOut').textContent,
+    closed: window.SpeedCam.measure.open === false,
+    gateShown: !document.getElementById('gateCtl').classList.contains('hidden')
+  }));
+  ok('A↔B 적용 → 구간 거리 1.6m 반영 + 오버레이 종료',
+    Math.abs(gateApplied.meters - 1.6) < 0.001 && /1\.6 m/.test(gateApplied.out) &&
+    gateApplied.closed && gateApplied.gateShown, gateApplied);
+
+  // 단일 거리 적용 (② B 지점 거리만)
+  await page.click('#btnMeasureGate');
+  await sleep(300);
+  await page.evaluate(() => { window.__fireOrient(45, 0, 0); });
+  await sleep(150);
+  await page.click('#btnMeasCaptureA');
+  await page.evaluate(() => { window.__fireOrient(70, 0, 90); });
+  await sleep(150);
+  await page.click('#btnMeasCaptureB');
+  await sleep(200);
+  await page.click('#btnMeasApplySingle');
+  await sleep(300);
+  const singleApplied = await page.evaluate(() => ({
+    meters: window.SpeedCam.state.gateMeters,
+    out: document.getElementById('gateOut').textContent,
+    closed: window.SpeedCam.measure.open === false
+  }));
+  ok('"② 이 거리만 적용" → 3.8m (B 지점 거리) 반영',
+    Math.abs(singleApplied.meters - 3.8465) < 0.06 && /3\.8 m/.test(singleApplied.out) && singleApplied.closed, singleApplied);
+
+  // 영점 보정: 센서가 88° 로 읽히는 상태에서 수직 영점을 잡으면 2° 보정
+  await page.evaluate(() => window.SpeedCam.setMode('live'));
+  await page.click('#btnMeasureLive');
+  await sleep(300);
+  await page.evaluate(() => window.__fireOrient(88, 0, 30));
+  await sleep(200);
+  await page.click('#btnMeasZero');
+  await sleep(200);
+  const zeroed = await page.evaluate(() => ({
+    zero: window.SpeedCam.measure.zero,
+    deg: document.getElementById('mAngle').textContent
+  }));
+  ok('🎯 영점 보정 → 센서 88° 가 90° 로 (+2°)', Math.abs(zeroed.zero - 2) < 0.11 && zeroed.deg === '90', zeroed);
+  await page.evaluate(() => { window.SpeedCam.measure.zero = 0; window.SpeedCam.closeMeasure(); });
+  await sleep(300);
+  // 뒤따르는 테스트가 기본 설정으로 돌도록 되돌린다
+  await page.evaluate(() => { window.SpeedCam.setDistance(5); window.SpeedCam.setGateMeters(3); });
+  ok('거리 재기 닫으면 실시간 패널 복귀',
+    await page.evaluate(() => !window.SpeedCam.measure.open &&
+      !document.getElementById('liveCtl').classList.contains('hidden') &&
+      document.getElementById('measureCtl').classList.contains('hidden')));
+
   /* ------------------------------------------------------------ 4) 기록 UI */
   const clear = await page.evaluate(() => {
     document.getElementById('btnClear').click();
