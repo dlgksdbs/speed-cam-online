@@ -452,6 +452,10 @@
           height: { ideal: 720 }
         }
       });
+      if (el.cam.getAttribute('src')) {
+        el.cam.removeAttribute('src');
+        el.cam.load();
+      }
       el.cam.srcObject = stream;
       await el.cam.play().catch(function () {});
       if (el.cam.readyState < 2) {

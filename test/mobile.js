@@ -338,6 +338,19 @@ function ok(name, cond, extra) {
     fileMode.paused === false && fileMode.ready === true && fileMode.kmh > 5, fileMode);
   await shot('07-file-mode.png');
 
+  // 동영상 → 카메라로 복귀 (srcObject 전환)
+  await page.click('[data-src="camera"]');
+  await sleep(2200);
+  const backCam = await page.evaluate(() => ({
+    src: window.SpeedCam.state.source,
+    vw: document.getElementById('cam').videoWidth,
+    ready: window.SpeedCam.state.cameraReady,
+    playing: !document.getElementById('cam').paused,
+    demoHidden: document.getElementById('demoView').classList.contains('hidden')
+  }));
+  ok('동영상 → 카메라 복귀 (스트림 다시 재생)', backCam.src === 'camera' && backCam.vw > 0 &&
+    backCam.ready === true && backCam.playing === true && backCam.demoHidden === true, backCam);
+
   /* ------------------------------------------- 6) 카메라 권한 거부 대체 UI */
   const p2 = await browser.newPage();
   p2.setDefaultTimeout(20000);
