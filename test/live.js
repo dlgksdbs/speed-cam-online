@@ -155,6 +155,41 @@ function ok(name, cond, extra) {
   ok('라이브: 적용 → 거리 1.4m 반영·오버레이 종료',
     lmApply.dist === 1.4 && /1\.4 m/.test(lmApply.out) && lmApply.closed, lmApply);
 
+  // 라이브: 구간 통과 A↔B 거리 자동 계산 (가상 센서)
+  await page.evaluate(() => window.SpeedCam.setMode('gate'));
+  await page.click('#btnMeasureGate');
+  await sleep(400);
+  await page.evaluate(() => {
+    window.__fire = (b, a) => window.dispatchEvent(new DeviceOrientationEvent(
+      'deviceorientation', { alpha: a, beta: b, gamma: 0, absolute: true }));
+    window.SpeedCam.setMeasureHeight(1.4);
+    window.SpeedCam.setSim(false);   // 앞 단계의 시뮬레이션을 끄고 센서 값을 쓴다
+    window.__fire(45, 0);
+  });
+  await sleep(200);
+  await page.click('#btnMeasCaptureA');
+  await page.evaluate(() => window.__fire(60, 40));
+  await sleep(200);
+  await page.click('#btnMeasCaptureB');
+  await sleep(300);
+  const spanLive = await page.evaluate(() => ({
+    step: window.SpeedCam.measure.step,
+    span: window.SpeedCam.measure.span,
+    note: document.getElementById('mSpanNote').textContent
+  }));
+  ok('라이브: A·B 두 점 → 코사인 법칙 A↔B 1.62m',
+    spanLive.step === 'ready' && spanLive.span && Math.abs(spanLive.span.meters - 1.62) < 0.05, spanLive);
+  await shot('06-live-measure-gate.png');
+  await page.click('#btnMeasApply');
+  await sleep(300);
+  const gateLive = await page.evaluate(() => ({
+    meters: window.SpeedCam.state.gateMeters,
+    out: document.getElementById('gateOut').textContent,
+    closed: window.SpeedCam.measure.open === false
+  }));
+  ok('라이브: A↔B 1.6m 를 구간 거리에 적용',
+    Math.abs(gateLive.meters - 1.6) < 0.001 && /1\.6 m/.test(gateLive.out) && gateLive.closed, gateLive);
+
   ok('콘솔 오류 · pageerror 0', errors.length === 0, errors.slice(0, 6));
 
   const summary = await page.evaluate(() => ({
