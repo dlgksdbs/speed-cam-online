@@ -1264,6 +1264,10 @@
   function resetMeasure() {
     tracker.reset();
     gate.reset();
+    AI.tracks = [];
+    AI.focus = null;
+    AI.srcKey = '';
+    AI.tracker.reset();
     state.kmh = 0; state.mps = 0;
     state.gateState = 'idle'; state.gateResult = null;
     detector.reset();
