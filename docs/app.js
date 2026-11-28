@@ -30,7 +30,11 @@
     lastPeakRec: 0,
     gateState: 'idle',
     gateResult: null,
-    height: 1.4
+    height: 1.4,
+    autoDist: true,      // AI가 잡은 거리를 자동으로 적용
+    aiDist: 0,           // AI가 마지막으로 잡은 거리(m)
+    speedSrc: 'motion',  // 지금 계기판 숫자의 출처: ai | motion
+    aiLabel: ''
   };
 
   const el = {
@@ -47,7 +51,10 @@
     mSensorBadge: $('mSensorBadge'), mGuide: $('mGuide'), mSpanNote: $('mSpanNote'),
     mHeightOut: $('mHeightOut'), mSim: $('mSim'), btnMeasSim: $('btnMeasSim'),
     btnMeasApply: $('btnMeasApply'), btnMeasCaptureA: $('btnMeasCaptureA'),
-    btnMeasCaptureB: $('btnMeasCaptureB'), btnMeasApplySingle: $('btnMeasApplySingle')
+    btnMeasCaptureB: $('btnMeasCaptureB'), btnMeasApplySingle: $('btnMeasApplySingle'),
+    aiChip: $('aiChip'), aiState: $('aiState'), aiDot: $('aiDot'), aiNote: $('aiNote'),
+    btnAutoDist: $('btnAutoDist'), distNow: $('distNow'), distTag: $('distTag'),
+    distOut: $('distOut'), advBox: $('advBox')
   };
 
   /* ------------------------------------------------------------- 작업 캔버스 */
@@ -104,6 +111,7 @@
       if (d && typeof d.peak === 'number') state.peak = d.peak;
       if (d && typeof d.sound === 'boolean') state.sound = d.sound;
       if (d && typeof d.height === 'number' && d.height > 0) state.height = d.height;
+      if (d && typeof d.autoDist === 'boolean') state.autoDist = d.autoDist;
       if (d && typeof d.zero === 'number' && isFinite(d.zero)) meas.zero = d.zero;
     } catch (e) { /* ignore */ }
   }
@@ -112,7 +120,7 @@
     try {
       localStorage.setItem(STORE_KEY, JSON.stringify({
         records: state.records.slice(0, 60), peak: state.peak, sound: state.sound,
-        height: state.height, zero: meas.zero
+        height: state.height, zero: meas.zero, autoDist: state.autoDist
       }));
     } catch (e) { /* ignore */ }
   }
@@ -130,6 +138,8 @@
       mps: Math.round(mps * 100) / 100,
       ms: extra && extra.ms ? Math.round(extra.ms) : null,
       meters: extra && extra.meters ? extra.meters : null,
+      src: extra && extra.src ? extra.src : null,
+      label: extra && extra.label ? extra.label : null,
       at: Date.now()
     };
     state.records.unshift(rec);
@@ -157,7 +167,8 @@
       const small = document.createElement('span');
       small.className = 'small';
       small.textContent = 'km/h · ' + r.mps.toFixed(2) + ' m/s' +
-        (r.ms ? ' · ' + r.ms + 'ms' : '');
+        (r.ms ? ' · ' + r.ms + 'ms' : '') +
+        (r.src === 'ai' ? ' · AI' : '');
       const time = document.createElement('span');
       time.className = 'time';
       time.textContent = fmtTime(new Date(r.at));
@@ -166,6 +177,231 @@
     });
     list.innerHTML = '';
     list.appendChild(frag);
+  }
+
+  /* ============================================ 🤖 AI 자동 거리 (COCO-SSD) */
+  /*
+   * 카메라를 비추는 순간 TensorFlow.js + COCO-SSD(lite_mobilenet_v2)가 물체를 찾고,
+   *  - 종류별 표준 크기 + 박스 픽셀 크기 → 물체까지 거리(m)
+   *  - 박스 중심점의 프레임 간 이동 → 실제 속력(km/h, m/s)
+   * 을 매 갱신마다 계산해 화면 위에 바로 보여 준다.
+   * 모델 로딩 중이거나 COCO가 모르는 물체는 기존 프레임 차이 추적이 그대로 이어받는다.
+   */
+  const AI = {
+    status: 'idle',       // idle | loading | ready | failed
+    cdn: '',
+    error: null,
+    model: null,
+    tracker: new E.BoxTracker(),
+    canvas: document.createElement('canvas'),
+    tracks: [],
+    focus: null,
+    busy: false,
+    manual: false,        // 테스트에서 실제 검출을 잠시 멈출 때
+    runs: 0,
+    lastRunAt: 0,
+    detectMs: 0,
+    avgMs: 0,
+    srcKey: '',
+    intervalMs: 220,
+    disabled: /(?:^|[?&])noai=1(?:&|$)/.test(location.search),   // 테스트/가벼운 모드 (?noai=1)
+    loaded: {}
+  };
+
+  const AI_CDN = [
+    {
+      name: 'jsdelivr',
+      tf: 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js',
+      coco: 'https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js'
+    },
+    {
+      name: 'unpkg',
+      tf: 'https://unpkg.com/@tensorflow/tfjs@4.22.0/dist/tf.min.js',
+      coco: 'https://unpkg.com/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js'
+    }
+  ];
+
+  function loadScriptOnce(src, timeoutMs) {
+    if (AI.loaded[src]) return Promise.resolve();
+    return new Promise(function (resolve, reject) {
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.crossOrigin = 'anonymous';
+      let done = false;
+      const tm = setTimeout(function () {
+        if (done) return;
+        done = true;
+        s.remove();
+        reject(new Error('timeout'));
+      }, timeoutMs || 25000);
+      s.onload = function () {
+        if (done) return;
+        done = true;
+        clearTimeout(tm);
+        AI.loaded[src] = true;
+        resolve();
+      };
+      s.onerror = function () {
+        if (done) return;
+        done = true;
+        clearTimeout(tm);
+        s.remove();
+        reject(new Error('load'));
+      };
+      document.head.appendChild(s);
+    });
+  }
+
+  const AI_NOTE = {
+    idle: '사람·자동차를 비추면 AI가 거리를 자동으로 잡고, 화면 위에 물체별 거리·속력을 함께 보여 줍니다.',
+    loading: 'AI 준비 중… 그동안에도 모션 추적으로 먼저 측정할 수 있어요.',
+    ready: 'AI가 물체 거리를 자동으로 잡습니다. 모르는 물체는 모션 추적이 이어받습니다.',
+    failed: 'AI를 불러오지 못했어요 — 모션 추적 + 수동 거리로 계속 측정합니다.'
+  };
+
+  function setAiStatus() {
+    let text = 'AI 준비 중';
+    let cls = 'loading';
+    if (AI.disabled) { text = 'AI 꺼짐'; cls = 'off'; }
+    else if (AI.status === 'ready') { text = 'AI 자동'; cls = 'on'; }
+    else if (AI.status === 'failed') { text = 'AI 없음 · 모션'; cls = 'off'; }
+    else if (AI.status === 'idle') { text = 'AI 대기'; cls = 'loading'; }
+    if (el.aiState) el.aiState.textContent = text;
+    if (el.aiChip) el.aiChip.className = 'ai-chip ' + cls;
+    if (el.aiDot) el.aiDot.setAttribute('data-state', cls);
+    if (el.aiNote && AI_NOTE[AI.status]) el.aiNote.textContent = AI_NOTE[AI.status];
+  }
+
+  async function loadAi() {
+    if (AI.disabled) return AI.status;
+    if (AI.status === 'loading' || AI.status === 'ready') return AI.status;
+    AI.status = 'loading';
+    setAiStatus();
+    for (let i = 0; i < AI_CDN.length; i++) {
+      const c = AI_CDN[i];
+      try {
+        await loadScriptOnce(c.tf);
+        await loadScriptOnce(c.coco);
+        if (!window.tf || !window.cocoSsd) throw new Error('script missing');
+        try {
+          if (window.tf.getBackend && window.tf.getBackend() !== 'webgl') await window.tf.setBackend('webgl');
+          await window.tf.ready();
+        } catch (e) { /* WebGL이 없으면 CPU 백엔드로도 동작한다 */ }
+        AI.model = await window.cocoSsd.load({ base: 'lite_mobilenet_v2' });
+        AI.cdn = c.name;
+        AI.error = null;
+        AI.status = 'ready';
+        setAiStatus();
+        updateReadout();
+        return AI.status;
+      } catch (e) {
+        AI.error = (e && e.message) ? e.message : String(e);
+        AI.model = null;
+      }
+    }
+    AI.status = 'failed';
+    setAiStatus();
+    updateReadout();
+    return AI.status;
+  }
+
+  function aiSrcKey() {
+    return state.source + '|' + state.sourceW + 'x' + state.sourceH;
+  }
+
+  /** 한 프레임 검출 → 트랙 갱신 (테스트에서도 직접 부를 수 있게 분리) */
+  async function aiDetectFrame(target, w, h, t) {
+    if (AI.status !== 'ready' || !AI.model || AI.busy) return null;
+    if (!target || !(w > 0) || !(h > 0)) return null;
+    AI.busy = true;
+    const t0 = performance.now();
+    try {
+      const dw = Math.min(320, Math.max(160, Math.round(w / 3)));
+      const dh = Math.max(60, Math.round((dw * h) / w));
+      if (AI.canvas.width !== dw || AI.canvas.height !== dh) {
+        AI.canvas.width = dw;
+        AI.canvas.height = dh;
+      }
+      const ctx = AI.canvas.getContext('2d');
+      ctx.drawImage(target, 0, 0, dw, dh);
+      const dets = await AI.model.detect(AI.canvas, 8, 0.4);
+      const sx = w / dw, sy = h / dh;
+      const mapped = (dets || []).map(function (d) {
+        return {
+          'class': d.class,
+          score: d.score,
+          bbox: [d.bbox[0] * sx, d.bbox[1] * sy, d.bbox[2] * sx, d.bbox[3] * sy]
+        };
+      });
+      AI.detectMs = Math.round(performance.now() - t0);
+      AI.runs++;
+      AI.lastRunAt = performance.now();
+      AI.lastDets = mapped;
+      // 기기 성능에 맞춰 검출 주기를 늘린다 (추론이 느린 기기에서 화면이 멈추지 않게)
+      AI.avgMs = AI.avgMs ? AI.avgMs * 0.7 + AI.detectMs * 0.3 : AI.detectMs;
+      AI.intervalMs = clamp(Math.round(AI.avgMs * 2.5) + 150, 250, 6000);
+      return AI.tracker.update(mapped, t, {
+        frameWidthPx: w, frameHeightPx: h, fovDeg: state.fov
+      });
+    } catch (e) {
+      AI.error = (e && e.message) ? e.message : String(e);
+      if (AI.runs === 0) { AI.status = 'failed'; setAiStatus(); }
+      return null;
+    } finally {
+      AI.busy = false;
+    }
+  }
+
+  function runAiDetect(t) {
+    if (AI.manual || AI.status !== 'ready' || !AI.model || AI.busy) return;
+    // 구간 통과는 프레임 간격이 곧 정밀도 — AI 추론으로 메인 스레드를 막지 않는다
+    if (state.mode === 'gate') return;
+    if (meas.open || document.hidden) return;
+    if (t - AI.lastRunAt < AI.intervalMs) return;
+    const src = currentSource();
+    if (!src) return;
+    const key = aiSrcKey();
+    if (key !== AI.srcKey) {
+      AI.srcKey = key;
+      AI.tracker.reset();
+      AI.tracks = [];
+      AI.focus = null;
+    }
+    aiDetectFrame(src.el, src.w, src.h, t).then(function (tracks) {
+      if (tracks) AI.tracks = tracks;
+    });
+  }
+
+  function aiTrackArea(tr) { return tr.box.w * tr.box.h; }
+
+  /** 지금 계기판이 따라갈 물체 고르기 (움직이는 것 우선, 없으면 가장 큰 것) */
+  function pickAiFocus(t) {
+    // 검출 주기가 느린 기기에서도 트랙이 끊기지 않게 (주기의 2배까지 살아 있는 것으로 본다)
+    const aliveMs = Math.max(900, AI.intervalMs * 2.2);
+    const live = AI.tracks.filter(function (tr) { return t - tr.lastT < aliveMs; });
+    if (!live.length) return null;
+    const prev = AI.focus ? live.filter(function (tr) { return tr.id === AI.focus.id; })[0] : null;
+    let moving = null;
+    live.forEach(function (tr) {
+      if (tr.distOk && tr.kmh >= 1.2 && (!moving || tr.kmh > moving.kmh)) moving = tr;
+    });
+    if (!moving) {
+      if (prev) return prev;
+      return live.slice().sort(function (a, b) { return aiTrackArea(b) - aiTrackArea(a); })[0];
+    }
+    if (prev && prev.distOk && prev.kmh >= moving.kmh * 0.65) return prev;   // 잦은 전환 방지
+    return moving;
+  }
+
+  function updateAi(t) {
+    AI.focus = pickAiFocus(t);
+    const f = AI.focus;
+    state.aiLabel = f && E.objectSize(f.label) ? E.objectSize(f.label).name : (f ? f.label : '');
+    const aliveMs = Math.max(900, AI.intervalMs * 2.2);
+    if (state.autoDist && f && f.distOk && t - f.lastT < aliveMs) {
+      applyAutoDistance(f.meters);
+    }
   }
 
   /* --------------------------------------------------------------- 오버레이 */
@@ -203,6 +439,15 @@
 
     // 구간 통과 선
     if (state.mode === 'gate') drawGate(ctx, box);
+
+    // AI가 잡은 물체 박스 (거리·속력 라벨까지)
+    drawAiTracks(ctx, box, map, t);
+
+    // AI가 속력을 따라가는 중이면 모션 박스는 그리지 않는다 (박스가 겹쳐 보이지 않게)
+    if (state.speedSrc === 'ai' && AI.focus) {
+      if (state.mode === 'live' && !AI.tracks.length) drawIdleHint(ctx, box);
+      return;
+    }
 
     if (!tracker.has || state.kmh < 0.25) {
       if (state.mode === 'live' && state.cameraReady) drawIdleHint(ctx, box);
@@ -259,8 +504,22 @@
     ctx.lineWidth = 1;
     ctx.stroke();
 
+    // AI 박스가 같은 물체를 잡고 있으면 모션 박스 라벨은 겹치므로 생략한다
+    ctx.font = '600 10px ui-monospace, monospace';
+    let aiOverlap = false;
+    for (let i = 0; i < AI.tracks.length; i++) {
+      const tr = AI.tracks[i];
+      if (t - tr.lastT > 700) continue;
+      const ax = map.x(tr.box.x), ay = map.y(tr.box.y);
+      const aw = map.x(tr.box.x + tr.box.w) - ax, ah = map.y(tr.box.y + tr.box.h) - ay;
+      const ix = Math.max(0, Math.min(rx + rw, ax + aw) - Math.max(rx, ax));
+      const iy = Math.max(0, Math.min(ry + rh, ay + ah) - Math.max(ry, ay));
+      const inter = ix * iy, uni = rw * rh + aw * ah - inter;
+      if (uni > 0 && inter / uni > 0.3) { aiOverlap = true; break; }
+    }
+
     // 속도 라벨
-    const label = state.kmh >= 1 ? Math.round(state.kmh) + ' km/h' : '';
+    const label = !aiOverlap && state.kmh >= 1 ? Math.round(state.kmh) + ' km/h' : '';
     if (label) {
       ctx.font = '600 10px ui-monospace, monospace';
       const tw = ctx.measureText(label).width + 10;
@@ -328,8 +587,54 @@
     ctx.font = '600 10px ui-monospace, monospace';
     ctx.fillStyle = 'rgba(200,214,232,.5)';
     ctx.textAlign = 'center';
-    ctx.fillText('움직이는 물체를 비춰 주세요', box.w / 2, box.h - 46);
+    const msg = AI.status === 'ready'
+      ? '사람·자동차를 비추면 거리·속력을 자동으로 잽니다'
+      : '움직이는 물체를 비춰 주세요';
+    ctx.fillText(msg, box.w / 2, box.h - 46);
     ctx.textAlign = 'left';
+  }
+
+  /** AI 트랙 박스 + [사람 · 3.2m · 14 km/h] 라벨 */
+  function drawAiTracks(ctx, box, map, t) {
+    if (!AI.tracks.length) return;
+    AI.tracks.forEach(function (tr) {
+      if (t - tr.lastT > 700) return;
+      const r = tr.box;
+      const x = map.x(r.x), y = map.y(r.y);
+      const w = Math.max(10, map.x(r.x + r.w) - x);
+      const h = Math.max(10, map.y(r.y + r.h) - y);
+      if (x + w < 0 || y + h < 0 || x > box.w || y > box.h) return;
+      const focus = !!(AI.focus && tr.id === AI.focus.id);
+      const hot = focus && state.speedSrc === 'ai' && tr.kmh > 60;
+      const col = hot ? 'rgba(255,138,76,.95)' : focus ? 'rgba(56,224,200,.95)' : 'rgba(120,190,255,.6)';
+
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.lineWidth = focus ? 2 : 1.2;
+      if (!focus) ctx.setLineDash([5, 4]);
+      ctx.strokeRect(x, y, w, h);
+      ctx.restore();
+
+      const std = E.objectSize(tr.label);
+      const parts = [std ? std.name : (tr.label || '물체')];
+      if (tr.distOk) parts.push(tr.meters.toFixed(1) + 'm');
+      if (state.autoDist && tr.distOk && tr.kmh >= 1) parts.push(Math.round(tr.kmh) + ' km/h');
+      const label = parts.join(' · ');
+
+      ctx.font = '700 9.5px ui-monospace, monospace';
+      const tw = Math.min(box.w - 8, ctx.measureText(label).width + 10);
+      const lx = clamp(x, 3, box.w - tw - 3);
+      // 위쪽 상단 바(모드·AI·최고 배지)와 겹치면 박스 안쪽 위에 그린다
+      let ly = y - 15;
+      if (ly < 40) ly = Math.min(y + 3, box.h - 16);
+      ly = clamp(ly, 3, box.h - 16);
+      ctx.fillStyle = focus ? 'rgba(6,10,14,.86)' : 'rgba(6,10,14,.68)';
+      ctx.beginPath();
+      if (ctx.roundRect) { ctx.roundRect(lx, ly, tw, 14, 4); ctx.fill(); }
+      else ctx.fillRect(lx, ly, tw, 14);
+      ctx.fillStyle = hot ? '#ffb08a' : focus ? '#8ff2e4' : '#a9c8f0';
+      ctx.fillText(label, lx + 5, ly + 10.5);
+    });
   }
 
   /* ============================================================ 📏 거리 재기 */
@@ -1030,7 +1335,11 @@
 
     tracker.update(target, t, pw);
 
-    // 픽셀 속도 → 실제 속력
+    // AI 객체 검출·추적 (모델이 준비되면 주기적으로)
+    runAiDetect(t);
+    updateAi(t);
+
+    // 픽셀 속도 → 실제 속력 (모션 추적 = AI가 모르는 물체의 폴백)
     const scale = src.w / pw;
     const pxPerSec = tracker.speed() * scale;
     const conv = E.toSpeeds(pxPerSec, {
@@ -1041,8 +1350,17 @@
     let kmh = conv.kmh;
     if (!tracker.has || tracker.missing > 3) kmh = 0;
     if (kmh < 0.4) kmh = 0;
+
+    // AI가 물체별로 잡은 속력이 있으면 그쪽을 계기판에 올린다
+    let speedSrc = 'motion';
+    const focus = AI.focus;
+    if (state.autoDist && focus && focus.distOk && focus.kmh >= 0.8 && t - focus.lastT < Math.max(900, AI.intervalMs * 2.2)) {
+      kmh = focus.kmh;
+      speedSrc = 'ai';
+    }
     state.kmh = kmh;
     state.mps = kmh / 3.6;
+    state.speedSrc = speedSrc;
 
     // 최고 속력 + 자동 기록 (실시간 모드에서만)
     if (state.mode === 'live' && kmh > state.peak + 0.05) {
@@ -1050,7 +1368,7 @@
       el.peakVal.textContent = String(Math.round(kmh));
       if (kmh > 2 && t - state.lastPeakRec > 1200) {
         state.lastPeakRec = t;
-        addRecord('live', kmh, state.mps);
+        addRecord('live', kmh, state.mps, { src: speedSrc, label: state.aiLabel, meters: state.distance });
         beep('peak');
       }
     }
@@ -1111,7 +1429,27 @@
     const k = state.kmh;
     el.kmh.textContent = k >= 10 ? String(Math.round(k)) : k > 0 ? k.toFixed(1) : '0';
     el.mps.textContent = k.toFixed(2);
-    el.gateMsg.textContent = k > 0 ? '추적 중' : '움직이는 물체를 비춰 주세요';
+    if (el.distNow) el.distNow.textContent = state.distance.toFixed(1);
+    if (el.distTag) {
+      let tag = '수동';
+      if (state.autoDist) {
+        if (AI.disabled) tag = '수동';
+        else if (AI.status === 'ready') tag = 'AI 자동';
+        else if (AI.status === 'failed') tag = 'AI 없음';
+        else tag = 'AI 대기';
+      }
+      if (el.distTag.textContent !== tag) el.distTag.textContent = tag;
+      el.distTag.classList.toggle('auto', state.autoDist);
+    }
+    let msg = '움직이는 물체를 비춰 주세요';
+    if (state.speedSrc === 'ai' && AI.focus) {
+      msg = (state.aiLabel || '물체') + ' 추적 중';
+    } else if (k > 0) {
+      msg = '추적 중';
+    } else if (AI.status === 'ready') {
+      msg = '사람·자동차를 비춰 보세요';
+    }
+    if (el.gateMsg.textContent !== msg) el.gateMsg.textContent = msg;
     el.readout.classList.toggle('hot', k > 60);
     el.readout.classList.toggle('slow', k < 1);
   }
@@ -1129,6 +1467,8 @@
     gate.A = state.gateA; gate.B = state.gateB; gate.meters = state.gateMeters;
     tracker.reset();
     gate.reset();
+    AI.tracks = [];
+    AI.focus = null;
     state.gateState = 'idle';
     state.gateResult = null;
     state.kmh = 0; state.mps = 0;
@@ -1136,15 +1476,49 @@
   }
 
   /* ------------------------------------------------------------------ UI 연결 */
-  function setDistance(m) {
+  function setDistance(m, opts) {
+    const auto = !!(opts && opts.auto);
     state.distance = m;
     const r = $('distRange');
-    r.value = String(m);
-    $('distOut').textContent = m.toFixed(1) + ' m';
+    if (r) r.value = String(m);
+    if (el.distOut) {
+      el.distOut.textContent = m.toFixed(1) + ' m';
+      el.distOut.classList.toggle('auto', auto);
+    }
     document.querySelectorAll('#distPresets button').forEach(function (b) {
-      b.classList.toggle('on', Math.abs(parseFloat(b.dataset.d) - m) < 0.001);
+      b.classList.toggle('on', !auto && Math.abs(parseFloat(b.dataset.d) - m) < 0.001);
     });
     syncFooter();
+    updateReadout();
+  }
+
+  /** AI가 잡은 거리를 슬라이더·하단 정보줄에 바로 반영 (자동 거리가 켜져 있을 때만) */
+  function applyAutoDistance(m) {
+    if (!state.autoDist || !(m > 0)) return;
+    const v = clamp(Math.round(m * 10) / 10, 0.4, 30);
+    state.aiDist = v;
+    if (Math.abs(v - state.distance) < 0.05) return;
+    setDistance(v, { auto: true });
+  }
+
+  /** 「자동 거리(AI)」 토글 — 켜지면 AI가 잡은 거리로 계속 갱신, 끄면 수동 고정 */
+  function setAutoDist(on, opts) {
+    state.autoDist = !!on;
+    if (el.btnAutoDist) {
+      el.btnAutoDist.classList.toggle('on', state.autoDist);
+      el.btnAutoDist.setAttribute('aria-checked', state.autoDist ? 'true' : 'false');
+      el.btnAutoDist.textContent = state.autoDist ? '켜짐' : '꺼짐';
+    }
+    if (el.distOut) el.distOut.classList.toggle('auto', state.autoDist);
+    if (!state.autoDist) {
+      state.aiDist = 0;
+      setDistance(state.distance);
+    } else if (AI.focus && AI.focus.distOk) {
+      applyAutoDistance(AI.focus.meters);
+    }
+    syncFooter();
+    updateReadout();
+    if (!opts || !opts.silent) saveStore();
   }
   function setFov(v) {
     state.fov = v;
@@ -1171,7 +1545,10 @@
     const srcName = state.source === 'demo' ? '데모' : state.source === 'file' ? '동영상' : '카메라';
     el.srcInfo.textContent = srcName + ' · ' + state.sourceW + '×' + state.sourceH;
     const setInfo = document.getElementById('setInfo');
-    if (setInfo) setInfo.textContent = '화각 ' + state.fov + '° · 거리 ' + state.distance.toFixed(1) + 'm 기준';
+    if (setInfo) {
+      const dtag = state.autoDist ? '자동거리(AI)' : '거리';
+      setInfo.textContent = '화각 ' + state.fov + '° · ' + dtag + ' ' + state.distance.toFixed(1) + 'm';
+    }
   }
 
   function toast(msg) {
@@ -1233,10 +1610,32 @@
     saveStore();
   });
 
-  $('distRange').addEventListener('input', function () { setDistance(parseFloat(this.value)); });
+  $('distRange').addEventListener('input', function () {
+    if (state.autoDist) { setAutoDist(false); toast('수동 거리로 고정'); }
+    setDistance(parseFloat(this.value));
+  });
   $('distPresets').addEventListener('click', function (e) {
     const b = e.target.closest('button');
-    if (b) setDistance(parseFloat(b.dataset.d));
+    if (!b) return;
+    if (state.autoDist) setAutoDist(false);
+    const v = parseFloat(b.dataset.d);
+    setDistance(v);
+    toast('거리 ' + v.toFixed(1) + 'm 고정 · AI 자동 꺼짐');
+  });
+  if (el.btnAutoDist) el.btnAutoDist.addEventListener('click', function () {
+    setAutoDist(!state.autoDist);
+    toast(state.autoDist ? '자동 거리(AI) 켜짐' : '자동 거리 꺼짐 · 수동 거리 사용');
+  });
+  if (el.aiChip) el.aiChip.addEventListener('click', function () {
+    if (AI.disabled) { toast('이 모드에서는 AI를 쓰지 않아요 — 모션 추적만 동작'); return; }
+    if (AI.status === 'idle' || AI.status === 'failed') {
+      AI.status = 'idle';
+      loadAi();
+      toast('AI 모델을 다시 불러옵니다');
+      return;
+    }
+    setAutoDist(!state.autoDist);
+    toast(state.autoDist ? '자동 거리(AI) 켜짐' : '자동 거리 꺼짐 · 수동 거리 사용');
   });
   $('fovRange').addEventListener('input', function () { setFov(parseInt(this.value, 10)); });
   $('sensRange').addEventListener('input', function () { setSens(parseInt(this.value, 10)); });
@@ -1332,6 +1731,7 @@
   el.btnSound.textContent = state.sound ? '🔔' : '🔕';
   el.btnSound.classList.toggle('off', !state.sound);
   setDistance(state.distance);
+  setAutoDist(state.autoDist, { silent: true });
   setFov(state.fov);
   setSens(state.sens);
   setGateMeters(state.gateMeters);
@@ -1341,6 +1741,7 @@
   el.gateBOut.textContent = Math.round(state.gateB * 100) + '%';
   syncFooter();
   updateReadout();
+  setAiStatus();
 
   // 테스트/디버그용 훅
   window.SpeedCam = {
@@ -1370,9 +1771,40 @@
     zeroCalibrate: zeroCalibrate,
     setMeasureHeight: setMeasureHeight,
     setSim: setSim,
-    measReading: measReading
+    measReading: measReading,
+    // AI 자동 거리
+    ai: AI,
+    setAutoDist: setAutoDist,
+    applyAutoDistance: applyAutoDistance,
+    loadAi: loadAi,
+    aiDetectFrame: aiDetectFrame,
+    runAiDetect: runAiDetect,
+    pickAiFocus: pickAiFocus,
+    pushDetections: function (dets, when) {
+      const src = currentSource() || { w: state.sourceW, h: state.sourceH };
+      AI.tracks = AI.tracker.update(dets, when == null ? performance.now() : when, {
+        frameWidthPx: src.w, frameHeightPx: src.h, fovDeg: state.fov
+      });
+      return AI.tracks;
+    },
+    setAiManual: function (on) { AI.manual = !!on; },
+    setAiStatus: setAiStatus,
+    aiReading: function () {
+      const f = AI.focus;
+      return {
+        status: AI.status, runs: AI.runs, cdn: AI.cdn, error: AI.error,
+        tracks: AI.tracks.map(function (tr) {
+          return { id: tr.id, label: tr.label, meters: tr.meters, kmh: tr.kmh, distOk: tr.distOk, seen: tr.seen };
+        }),
+        focus: f ? { id: f.id, label: f.label, meters: f.meters, kmh: f.kmh, distOk: f.distOk } : null,
+        autoDist: state.autoDist, speedSrc: state.speedSrc, distance: state.distance
+      };
+    }
   };
 
   // 자동으로 카메라를 켜 본다 (거부되면 데모 패널)
   startCamera(state.facing);
+
+  // AI 모델은 화면이 뜬 뒤 백그라운드로 불러온다 (카메라 시작을 막지 않는다)
+  if (!AI.disabled) setTimeout(function () { loadAi(); }, 2500);
 })();

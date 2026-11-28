@@ -7,10 +7,10 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="description" content="카메라로 움직이는 물체의 속력을 실시간으로 재는 웹 스피드건 — km/h · m/s · 폰 기울기 거리 재기">
+<meta name="description" content="카메라로 움직이는 물체의 거리와 속력을 한 번에 자동 측정하는 웹 스피드건 — AI 자동 거리 · km/h · m/s">
 <title>SPEED CAM · 카메라 속력 측정기</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📷</text></svg>">
-<link rel="stylesheet" href="style.css?v=20261128b">
+<link rel="stylesheet" href="style.css?v=20261128c">
 </head>
 <body>
 <div class="app" id="app">
@@ -38,12 +38,23 @@
         <button class="on" data-mode="live" role="tab">실시간 추적</button>
         <button data-mode="gate" role="tab">구간 통과</button>
       </div>
-      <div class="peak" id="peakChip"><span>최고</span><b id="peakVal">0</b><i>km/h</i></div>
+      <div class="stage-chips">
+        <button class="ai-chip loading" id="aiChip" type="button" aria-label="AI 자동 거리">
+          <span class="ai-dot" id="aiDot"></span><span id="aiState">AI 준비 중</span>
+        </button>
+        <div class="peak" id="peakChip"><span>최고</span><b id="peakVal">0</b><i>km/h</i></div>
+      </div>
     </div>
 
     <div class="readout">
       <div class="num"><b id="kmh">0</b><span class="u">km/h</span></div>
-      <div class="sub"><b id="mps">0.0</b> m/s<span class="sep">·</span><span id="gateMsg">대기 중</span></div>
+      <div class="sub">
+        <b id="mps">0.0</b> m/s
+        <span class="sep">·</span>
+        <b id="distNow">5.0</b><i class="dm">m</i><em class="dtag auto" id="distTag">AI 자동</em>
+        <span class="sep">·</span>
+        <span id="gateMsg">대기 중</span>
+      </div>
     </div>
 
     <div class="meas-hud hidden" id="measHud">
@@ -87,17 +98,20 @@
   <section class="panel" id="liveCtl">
     <div class="row">
       <label for="distRange">물체까지 거리</label>
-      <div class="row-right">
-        <output id="distOut">5.0 m</output>
-        <button class="btn mini-measure" id="btnMeasureLive" type="button">📏 거리 재기</button>
-      </div>
+      <output id="distOut" class="auto">5.0 m</output>
     </div>
-    <input type="range" id="distRange" min="0.3" max="20" step="0.1" value="5">
+    <input type="range" id="distRange" min="0.3" max="30" step="0.1" value="5">
     <div class="presets" id="distPresets">
       <button data-d="0.5">0.5m</button><button data-d="1">1m</button>
       <button data-d="3">3m</button><button data-d="5" class="on">5m</button>
       <button data-d="10">10m</button>
     </div>
+
+    <div class="row airow">
+      <label for="btnAutoDist">자동 거리 (AI)</label>
+      <button class="switch on" id="btnAutoDist" type="button" role="switch" aria-checked="true">켜짐</button>
+    </div>
+    <p class="tip" id="aiNote">사람·자동차를 비추면 AI가 거리를 자동으로 잡고, 화면 위에 물체별 거리·속력을 함께 보여 줍니다.</p>
 
     <div class="row">
       <label for="fovRange">수평 화각 (FOV)</label>
@@ -115,10 +129,7 @@
   <section class="panel hidden" id="gateCtl">
     <div class="row">
       <label for="gateRange">A ↔ B 실제 거리</label>
-      <div class="row-right">
-        <output id="gateOut">3.0 m</output>
-        <button class="btn mini-measure" id="btnMeasureGate" type="button">📏 거리 재기</button>
-      </div>
+      <output id="gateOut">3.0 m</output>
     </div>
     <input type="range" id="gateRange" min="0.3" max="30" step="0.1" value="3">
     <div class="presets" id="gatePresets">
@@ -172,6 +183,17 @@
     <input type="range" id="mSim" class="hidden" min="0" max="88" step="1" value="60">
   </section>
 
+  <details class="adv" id="advBox">
+    <summary>📏 고급 — 줄자 없이 거리 재기</summary>
+    <div class="adv-body">
+      <p class="tip">AI가 거리를 못 잡는 물체(손·장난감·공 등)를 잴 때만 쓰세요. 폰을 기울여 바닥까지 거리를 재고, A↔B 두 점을 찍으면 코사인 법칙으로 구간 거리를 구합니다.</p>
+      <div class="meas-actions">
+        <button class="btn" id="btnMeasureLive" type="button">📏 실시간 거리 재기</button>
+        <button class="btn" id="btnMeasureGate" type="button">📏 A↔B 거리 재기</button>
+      </div>
+    </div>
+  </details>
+
   <section class="records" id="records">
     <div class="rec-head">
       <b>측정 기록</b>
@@ -187,8 +209,9 @@
   <section class="help">
     <b>잘 재는 법</b>
     <ul>
+      <li>카메라를 물체 쪽으로 향하기만 하면 <b>AI가 사람·자동차의 거리와 속력을 자동으로</b> 잽니다.</li>
       <li>휴대폰을 물체 <b>진행 방향과 수직</b>으로, 흔들리지 않게 고정하세요.</li>
-      <li>거리는 카메라 렌즈에서 <b>물체까지 실제 거리</b>입니다. 줄자가 없으면 <b>📏 거리 재기</b>로 재 보세요.</li>
+      <li>AI가 모르는 물체(손·장난감 등)는 <b>모션 추적</b>이 이어받아요. 이때 거리는 <b>자동 거리</b> 값을 씁니다.</li>
       <li>가장 정확한 건 <b>구간 통과</b> — A·B 사이 거리만 정확하면 화각·거리 없이도 정확합니다.</li>
     </ul>
   </section>
@@ -200,7 +223,7 @@
   </footer>
 </div>
 
-<script src="engine.js?v=20261128b"></script>
-<script src="app.js?v=20261128b"></script>
+<script src="engine.js?v=20261128c"></script>
+<script src="app.js?v=20261128c"></script>
 </body>
 </html>

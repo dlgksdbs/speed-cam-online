@@ -252,6 +252,126 @@ ok('방위각을 못 읽으면 |d2-d1| 로 대신 (diff)', () => {
   assert.strictEqual(E.spanDistance({ d1: 0, d2: 4 }).ok, false);
 });
 
+console.log('\n[7] AI 자동 거리 (객체 표준 크기 → 거리)');
+ok('초점거리 f_px = W / (2·tan(FOV/2)) — 62°·1280px', () => {
+  near(E.focalLengthPx(1280, 62), 1065.14, 0.2, 'f_px');
+  near(E.focalLengthPx(1920, 62) / E.focalLengthPx(1280, 62), 1.5, 0.001, 'W 비례');
+  assert.strictEqual(E.focalLengthPx(0, 62), 0);
+});
+ok('사람 키 1.70m · 박스 높이 300px → 6.04m', () => {
+  const r = E.estimateDistanceFromBox({
+    box: { w: 300 * 0.45 / 1.70, h: 300 }, class: 'person', fovDeg: 62, frameWidthPx: 1280
+  });
+  assert.strictEqual(r.ok, true);
+  near(r.meters, 6.036, 0.01, '거리');
+  assert.strictEqual(r.mode, 'both', '폭·높이 일치 → both');
+  assert.strictEqual(r.label, '사람');
+});
+ok('자동차 옆모습(폭 200px) → 폭 기준 거리 9.6m', () => {
+  const r = E.estimateDistanceFromBox({
+    box: { w: 200, h: 160 }, class: 'car', fovDeg: 62, frameWidthPx: 1280
+  });
+  near(r.meters, 9.615, 0.03, '거리');
+  assert.strictEqual(r.mode, 'both');
+});
+ok('공 지름 0.22m · 44px → 5.3m', () => {
+  const r = E.estimateDistanceFromBox({
+    box: { w: 44, h: 44 }, class: 'sports ball', fovDeg: 62, frameWidthPx: 1280
+  });
+  near(r.meters, 5.326, 0.01, '거리');
+});
+ok('같은 박스라도 화각이 좁으면 더 멀다', () => {
+  const a = E.estimateDistanceFromBox({ box: { w: 80, h: 300 }, class: 'person', fovDeg: 62, frameWidthPx: 1280 });
+  const b = E.estimateDistanceFromBox({ box: { w: 80, h: 300 }, class: 'person', fovDeg: 40, frameWidthPx: 1280 });
+  assert.ok(b.meters > a.meters * 1.4, a.meters + ' → ' + b.meters);
+});
+ok('모르는 물체는 거리를 지어내지 않는다 (no_size)', () => {
+  const r = E.estimateDistanceFromBox({ box: { w: 100, h: 100 }, class: 'unicorn', fovDeg: 62, frameWidthPx: 1280 });
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'no_size');
+});
+ok('너무 작은 박스·화각 없음은 계산하지 않는다', () => {
+  assert.strictEqual(E.estimateDistanceFromBox({ box: { w: 3, h: 3 }, class: 'person', fovDeg: 62, frameWidthPx: 1280 }).reason, 'too_small');
+  assert.strictEqual(E.estimateDistanceFromBox({ box: { w: 80, h: 300 }, class: 'person', fovDeg: 0, frameWidthPx: 1280 }).reason, 'fov');
+});
+ok('거리는 0.4~30m 로 잘라 낸다 (clamped)', () => {
+  const near1 = E.estimateDistanceFromBox({ box: { w: 5000, h: 5000 }, class: 'person', fovDeg: 62, frameWidthPx: 1280 });
+  assert.strictEqual(near1.meters, 0.4);
+  assert.strictEqual(near1.reason, 'clamped');
+  const far = E.estimateDistanceFromBox({ box: { w: 12, h: 12 }, class: 'person', fovDeg: 62, frameWidthPx: 1280 });
+  assert.strictEqual(far.meters, 30);
+  assert.strictEqual(far.reason, 'clamped');
+});
+ok('표준 크기를 직접 넘길 수도 있다 (줄자로 잰 장난감)', () => {
+  const r = E.estimateDistanceFromBox({
+    box: { w: 100, h: 100 }, class: 'toy', realHeightM: 0.5, fovDeg: 62, frameWidthPx: 1280
+  });
+  assert.strictEqual(r.ok, true);
+  near(r.meters, 5.326, 0.02, '0.5m 높이');
+});
+
+console.log('\n[8] AI 박스 추적 (물체별 거리·속력)');
+ok('사람 박스가 80px/s 로 이동 → 6.04m 에서 1.63 km/h', () => {
+  const trk = new E.BoxTracker();
+  let t = 0, x = 100, tracks = null;
+  const bw = 300 * 0.45 / 1.70;
+  for (let i = 0; i < 12; i++) {
+    t += 250; x += 20;
+    tracks = trk.update([{ class: 'person', score: 0.9, bbox: [x, 100, bw, 300] }], t,
+      { frameWidthPx: 1280, frameHeightPx: 720, fovDeg: 62 });
+  }
+  assert.strictEqual(tracks.length, 1);
+  const tr = tracks[0];
+  near(tr.meters, 6.036, 0.05, '거리');
+  near(tr.kmh, 1.63, 0.06, 'kmh');
+  near(tr.mps, 0.453, 0.02, 'mps');
+  assert.strictEqual(tr.label, 'person');
+});
+ok('한 프레임만 봐도 거리는 나오고 속력은 0', () => {
+  const trk = new E.BoxTracker();
+  const tracks = trk.update([{ class: 'person', score: 0.9, bbox: [100, 100, 79, 300] }], 100,
+    { frameWidthPx: 1280, frameHeightPx: 720, fovDeg: 62 });
+  assert.strictEqual(tracks.length, 1);
+  near(tracks[0].meters, 6.036, 0.06, '거리');
+  assert.strictEqual(tracks[0].kmh, 0);
+});
+ok('두 물체(사람·자동차)를 다른 id 로 동시에 추적', () => {
+  const trk = new E.BoxTracker();
+  let t = 0, tracks = null;
+  for (let i = 0; i < 10; i++) {
+    t += 250;
+    tracks = trk.update([
+      { class: 'person', score: 0.92, bbox: [100 + i * 20, 100, 79, 300] },
+      { class: 'car', score: 0.8, bbox: [800 - i * 30, 200, 200, 160] }
+    ], t, { frameWidthPx: 1280, frameHeightPx: 720, fovDeg: 62 });
+  }
+  assert.strictEqual(tracks.length, 2);
+  const ids = tracks.map((r) => r.id);
+  assert.notStrictEqual(ids[0], ids[1]);
+  const car = tracks.filter((r) => r.label === 'car')[0];
+  const person = tracks.filter((r) => r.label === 'person')[0];
+  assert.ok(person && car, '두 클래스 모두');
+  assert.ok(person.kmh > 0.5 && car.kmh > 0.5, JSON.stringify(ids));
+  near(car.meters, 9.62, 0.2, '자동차 거리');
+});
+ok('물체가 사라지면 트랙이 정리된다', () => {
+  const trk = new E.BoxTracker({ maxAgeMs: 800 });
+  let t = 0;
+  for (let i = 0; i < 4; i++) {
+    t += 200;
+    trk.update([{ class: 'person', score: 0.9, bbox: [100 + i * 10, 100, 79, 300] }], t,
+      { frameWidthPx: 1280, frameHeightPx: 720, fovDeg: 62 });
+  }
+  assert.strictEqual(trk.update([], t + 200, { frameWidthPx: 1280 }).length, 1);
+  assert.strictEqual(trk.update([], t + 1200, { frameWidthPx: 1280 }).length, 0);
+});
+ok('신뢰도 낮은 검출은 버린다', () => {
+  const trk = new E.BoxTracker({ minScore: 0.5 });
+  const tracks = trk.update([{ class: 'person', score: 0.2, bbox: [100, 100, 79, 300] }], 100,
+    { frameWidthPx: 1280, frameHeightPx: 720, fovDeg: 62 });
+  assert.strictEqual(tracks.length, 0);
+});
+
 console.log('\n────────────────────────────────────────');
 if (fails.length) {
   console.error('실패 ' + fails.length + '건 / 통과 ' + pass + '건');

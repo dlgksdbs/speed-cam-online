@@ -42,18 +42,21 @@ function ok(name, cond, extra) {
     headless: 'new',
     protocolTimeout: 120000,
     executablePath: CHROME,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+      '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
       '--autoplay-policy=no-user-gesture-required',
       '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
       '--window-size=390,844']
   });
   const errors = [];
+  const responses = [];
   const page = await browser.newPage();
   page.setDefaultTimeout(30000);
   await page.setViewport({ width: 390, height: 844, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
   page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
   page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
   page.on('requestfailed', (r) => errors.push('requestfailed: ' + r.url()));
+  page.on('response', (r) => responses.push({ url: r.url(), status: r.status() }));
 
   const resp = await page.goto(LIVE, { waitUntil: 'domcontentloaded', timeout: 45000 });
   ok('라이브 접속 200', resp && resp.status() === 200, resp && resp.status());
@@ -81,6 +84,33 @@ function ok(name, cond, extra) {
   ok('CSS·엔진·앱 로드', head.engine === 'object' && head.cam === true && /gradient/.test(head.cssLoaded), head);
   ok('카메라 스트림 재생', head.vw > 0 && head.ready === true && parseInt(head.fps, 10) >= 10, head);
   await shot('01-live-camera.png');
+
+  // 🤖 AI 자동 거리 — 외부 CDN 스크립트·모델이 라이브에서 실제로 받아지는지
+  let ai = null;
+  for (let i = 0; i < 50; i++) {
+    ai = await page.evaluate(() => Object.assign(window.SpeedCam.aiReading(), {
+      runs: window.SpeedCam.ai.runs,
+      detMs: window.SpeedCam.ai.detectMs,
+      chip: document.getElementById('aiState').textContent,
+      chipCls: document.getElementById('aiChip').className,
+      tag: document.getElementById('distTag').textContent
+    }));
+    if (ai.status === 'ready' && ai.runs > 0) break;
+    await sleep(1000);
+  }
+  ok('라이브: AI(COCO-SSD) 모델 로드 · 추론 동작', ai.status === 'ready' && ai.runs > 0, ai);
+  ok('라이브: AI 배지 「AI 자동」 · 거리 태그', ai.chip === 'AI 자동' && /on/.test(ai.chipCls) && /AI/.test(ai.tag), ai);
+  console.log('  · AI 추론 ' + ai.runs + '회 · ' + ai.detMs + 'ms/frame · CDN ' + ai.cdn);
+
+  const cdn = responses.filter((r) => /tensorflow|tfjs-models|coco-ssd|ssdlite/.test(r.url));
+  const cdnOk = {
+    tf: cdn.filter((r) => /tf\.min\.js/.test(r.url) && r.status === 200).length,
+    coco: cdn.filter((r) => /coco-ssd(\.min)?\.js/.test(r.url) && r.status === 200).length,
+    model: cdn.filter((r) => /ssdlite_mobilenet_v2\/model\.json/.test(r.url) && r.status === 200).length,
+    total: cdn.length,
+    list: cdn.slice(0, 6)
+  };
+  ok('라이브: CDN 스크립트·모델 모두 200 (tf.js · coco-ssd · 가중치)', cdnOk.tf >= 1 && cdnOk.coco >= 1 && cdnOk.model >= 1 && cdnOk.total >= 3, cdnOk);
 
   // 데모 추적
   await page.click('[data-src="demo"]');
@@ -115,6 +145,7 @@ function ok(name, cond, extra) {
 
   // 📏 거리 재기 (라이브)
   await page.evaluate(() => window.SpeedCam.setMode('live'));
+  await page.evaluate(() => { document.getElementById('advBox').open = true; });
   await page.click('#btnMeasureLive');
   await sleep(400);
   const lm = await page.evaluate(() => ({
@@ -157,6 +188,7 @@ function ok(name, cond, extra) {
 
   // 라이브: 구간 통과 A↔B 거리 자동 계산 (가상 센서)
   await page.evaluate(() => window.SpeedCam.setMode('gate'));
+  await page.evaluate(() => { document.getElementById('advBox').open = true; });
   await page.click('#btnMeasureGate');
   await sleep(400);
   await page.evaluate(() => {

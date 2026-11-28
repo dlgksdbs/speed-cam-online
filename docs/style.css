@@ -398,3 +398,50 @@ input[type="range"]::-moz-range-thumb {
   min-width: 46px;
 }
 .switch.on { color: #17130a; background: var(--neon); border-color: var(--neon); }
+
+/* ==================================================== 🤖 AI 자동 거리 */
+.stage-chips { display: flex; align-items: center; gap: 6px; pointer-events: none; }
+.ai-chip {
+  display: flex; align-items: center; gap: 4px;
+  font-size: 9.5px; font-weight: 800; letter-spacing: .2px;
+  color: #9fb0c6; background: rgba(8, 10, 14, .72);
+  border: 1px solid rgba(90, 110, 140, .3); border-radius: 9px;
+  padding: 4px 7px; backdrop-filter: blur(6px);
+  pointer-events: auto; white-space: nowrap;
+  font-family: inherit;
+}
+.ai-chip .ai-dot { width: 6px; height: 6px; border-radius: 50%; background: #6b7688; flex: none; }
+.ai-chip.on { color: #08201b; background: var(--neon); border-color: var(--neon); }
+.ai-chip.on .ai-dot { background: #0a4237; animation: pulseDot 2s infinite; }
+.ai-chip.loading .ai-dot { background: var(--gold); animation: blink 1s infinite; }
+.ai-chip.off { color: #9aa3b4; }
+.ai-chip.off .ai-dot { background: #5b6475; }
+@keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+
+.readout .sub .dm { font-style: normal; font-size: 10px; color: #9fb0c6; margin-left: 1px; }
+.readout .sub .dtag {
+  font-style: normal; font-size: 8.5px; font-weight: 800; letter-spacing: .2px;
+  color: #17130a; background: var(--neon); border-radius: 4px;
+  padding: 1px 4px; margin-left: 3px; vertical-align: 1px;
+}
+.readout .sub .dtag:not(.auto) { color: #cfd8e6; background: #2a3242; }
+#distNow { color: var(--neon); }
+output.auto { color: var(--neon); }
+
+.airow { margin-top: 3px; }
+.airow label { font-size: 11px; }
+.ai-chip:active, .switch:active { opacity: .82; }
+
+details.adv {
+  background: linear-gradient(180deg, #10161e, #0c1016);
+  border: 1px solid #1b2330; border-radius: 12px;
+  padding: 8px 11px; flex: 0 1 auto;
+}
+details.adv > summary {
+  font-size: 10.5px; font-weight: 700; color: #8b97aa;
+  list-style: none; cursor: pointer;
+}
+details.adv > summary::-webkit-details-marker { display: none; }
+details.adv > summary::before { content: '▸ '; color: #566275; }
+details.adv[open] > summary::before { content: '▾ '; }
+.adv-body { padding-top: 7px; display: flex; flex-direction: column; gap: 6px; }

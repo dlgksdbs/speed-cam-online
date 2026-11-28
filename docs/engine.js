@@ -5,7 +5,10 @@
    - Detector  : 연속 프레임 차이(프레임 디퍼런스) + 임계값 + 연결 영역(blob)
    - Tracker   : blob 중심점을 따라가며 EMA 로 스무딩한 픽셀 속도(px/s) 계산
    - Gate      : 화면 위 A선 → B선 통과 시각을 선형 보간해 정확한 구간 속력 계산
-   - 순수 함수 : px↔m 변환 (거리 m + 수평 화각 FOV), 기울기 거리(d = h·tan)·코사인 법칙
+   - BoxTracker: AI(COCO-SSD) 바운딩 박스 여러 개를 프레임 간 이어 붙여(ID 매칭)
+                 물체별 거리(m)·속력(km/h, m/s)을 EMA 로 스무딩
+   - 순수 함수 : px↔m 변환 (거리 m + 수평 화각 FOV), 기울기 거리(d = h·tan)·코사인 법칙,
+                 객체 종류별 표준 크기 → 박스 픽셀 크기로 거리 역산(estimateDistanceFromBox)
    브라우저에서는 window.SpeedEngine, Node(테스트)에서는 module.exports 로 쓰인다.
    ============================================================================= */
 (function (root, factory) {
@@ -316,6 +319,125 @@
     return true;
   };
 
+  /* ------------------------------------------- AI 객체 인식 · 자동 거리 추정 */
+
+  /*
+   * COCO-SSD 는 물체의 종류(class)와 화면 위 바운딩 박스(px)만 돌려준다.
+   * 종류별 실제 크기를 알고 있으면 핀홀 카메라 모델로 거리를 역산할 수 있다.
+   *
+   *   f_px = W / (2 · tan(FOV/2))        (화면 폭 W px, 수평 화각 FOV)
+   *   거리  = f_px · 실제 크기(m) / 화면 위 크기(px)
+   *
+   * 예: 사람 키 1.70m 가 화면에서 170px 이고 f_px = 1000 이면 10m 앞이다.
+   * width = 좌우 폭, height = 세로 높이 (m). 정면/측면 어느 쪽이 잘 보이는지에
+   * 따라 폭·높이 중 픽셀 크기가 큰 쪽(정밀도가 높은 쪽)을 쓴다.
+   */
+  var OBJECT_SIZES = {
+    person: { name: '사람', w: 0.45, h: 1.70 },
+    bicycle: { name: '자전거', w: 0.55, h: 1.15 },
+    car: { name: '자동차', w: 1.80, h: 1.45 },
+    motorcycle: { name: '오토바이', w: 0.75, h: 1.15 },
+    bus: { name: '버스', w: 2.50, h: 3.10 },
+    truck: { name: '트럭', w: 2.40, h: 2.80 },
+    train: { name: '기차', w: 3.00, h: 3.50 },
+    'sports ball': { name: '공', w: 0.22, h: 0.22 },
+    dog: { name: '개', w: 0.32, h: 0.55 },
+    cat: { name: '고양이', w: 0.20, h: 0.28 },
+    bird: { name: '새', w: 0.20, h: 0.17 },
+    chair: { name: '의자', w: 0.45, h: 0.90 },
+    bench: { name: '벤치', w: 1.50, h: 0.85 },
+    'dining table': { name: '테이블', w: 1.20, h: 0.75 },
+    umbrella: { name: '우산', w: 1.00, h: 0.90 },
+    handbag: { name: '가방', w: 0.35, h: 0.30 },
+    backpack: { name: '백팩', w: 0.32, h: 0.45 },
+    bottle: { name: '병', w: 0.07, h: 0.25 },
+    cup: { name: '컵', w: 0.09, h: 0.10 },
+    'cell phone': { name: '휴대폰', w: 0.08, h: 0.16 },
+    laptop: { name: '노트북', w: 0.34, h: 0.24 },
+    book: { name: '책', w: 0.15, h: 0.22 },
+    'stop sign': { name: '정지 표지', w: 0.75, h: 0.75 },
+    skateboard: { name: '스케이트보드', w: 0.22, h: 0.80 }
+  };
+
+  /** 화면 폭과 수평 화각 → 초점 거리(px). 가로·세로 픽셀이 정사각이라 한 값으로 둘 다 쓴다. */
+  function focalLengthPx(frameWidthPx, fovDeg) {
+    if (!(frameWidthPx > 0) || !(fovDeg > 0) || fovDeg >= 180) return 0;
+    return frameWidthPx / (2 * Math.tan((fovDeg * Math.PI) / 360));
+  }
+
+  /** 클래스 이름(영문) → { name(한글), w, h } (모르는 클래스면 null) */
+  function objectSize(label) {
+    if (label == null) return null;
+    var key = String(label).toLowerCase();
+    return OBJECT_SIZES[key] || null;
+  }
+
+  var DIST_MIN_M = 0.4;
+  var DIST_MAX_M = 30;
+
+  /**
+   * 바운딩 박스 픽셀 크기 + 물체 종류 → 거리(m)
+   * @param {object} opts
+   *   box            {x, y, w, h}  화면(프레임) 픽셀
+   *   class|label    'person' 등 COCO 클래스 이름
+   *   fovDeg         수평 화각(도)
+   *   frameWidthPx   프레임 폭(px) — 박스와 같은 좌표계
+   *   realWidthM / realHeightM  (선택) 표준 크기를 덮어쓸 때
+   *   minM / maxM    (선택) 클램프 범위
+   * @returns {{ok:boolean, meters:number, raw:number, mode:string, label:string, reason:string|null}}
+   *   mode: 'both' | 'width' | 'height' | 'custom'
+   *   reason: 'no_size' | 'fov' | 'too_small' | 'clamped'
+   */
+  function estimateDistanceFromBox(opts) {
+    opts = opts || {};
+    var box = opts.box || {};
+    var label = opts['class'] != null ? opts['class'] : opts.label;
+    var std = objectSize(label);
+    var realW = opts.realWidthM > 0 ? opts.realWidthM : (std ? std.w : 0);
+    var realH = opts.realHeightM > 0 ? opts.realHeightM : (std ? std.h : 0);
+    var name = std ? std.name : (label == null ? '' : String(label));
+    if (!(realW > 0) && !(realH > 0)) {
+      return { ok: false, meters: 0, raw: 0, mode: 'custom', label: name, reason: 'no_size' };
+    }
+    var f = focalLengthPx(opts.frameWidthPx, opts.fovDeg);
+    if (!(f > 0)) return { ok: false, meters: 0, raw: 0, mode: 'custom', label: name, reason: 'fov' };
+
+    var bw = box.w > 0 ? box.w : 0;
+    var bh = box.h > 0 ? box.h : 0;
+    if (bw < 6 && bh < 6) {
+      return { ok: false, meters: 0, raw: 0, mode: 'custom', label: name, reason: 'too_small' };
+    }
+
+    var dW = realW > 0 && bw >= 4 ? (f * realW) / bw : 0;
+    var dH = realH > 0 && bh >= 4 ? (f * realH) / bh : 0;
+    var mode = 'custom';
+    var raw = 0;
+
+    if (dW > 0 && dH > 0) {
+      var ratio = dW / dH;
+      if (ratio > 0.7 && ratio < 1.45) {
+        // 폭·높이 추정이 서로 비슷하다 → 픽셀이 큰 쪽에 더 무게를 준 평균
+        raw = (dW * bw + dH * bh) / (bw + bh);
+        mode = 'both';
+      } else {
+        raw = bh >= bw ? dH : dW;
+        mode = bh >= bw ? 'height' : 'width';
+      }
+    } else if (dH > 0) {
+      raw = dH;
+      mode = 'height';
+    } else {
+      raw = dW;
+      mode = 'width';
+    }
+
+    var minM = opts.minM > 0 ? opts.minM : DIST_MIN_M;
+    var maxM = opts.maxM > 0 ? opts.maxM : DIST_MAX_M;
+    var meters = Math.max(minM, Math.min(maxM, raw));
+    var reason = meters !== raw ? 'clamped' : null;
+    return { ok: true, meters: meters, raw: raw, mode: mode, label: name, reason: reason };
+  }
+
   /* --------------------------------------------------------- 기울기 거리 재기 */
 
   /*
@@ -396,6 +518,184 @@
     const m2 = d1 * d1 + d2 * d2 - 2 * d1 * d2 * Math.cos(deg2rad(y));
     return { ok: true, meters: Math.sqrt(Math.max(0, m2)), mode: 'cosine' };
   }
+
+  /* -------------------------------------------------------------- BoxTracker */
+
+  /** 두 박스의 IoU (0~1) */
+  function iou(a, b) {
+    if (!a || !b) return 0;
+    const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
+    const x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
+    const iw = x2 - x1, ih = y2 - y1;
+    if (iw <= 0 || ih <= 0) return 0;
+    const inter = iw * ih;
+    const uni = a.w * a.h + b.w * b.h - inter;
+    return uni > 0 ? inter / uni : 0;
+  }
+
+  /**
+   * AI 검출 결과(여러 박스)를 프레임 사이에서 이어 붙이는 추적기.
+   *  - 매칭: 같은 클래스 + 중심이 가까움 + IoU → 가장 그럴듯한 기존 트랙에 붙인다
+   *  - 스무딩: 박스 좌표·거리·중심 속도를 EMA 로 (검출 박스가 떨려도 숫자가 튀지 않게)
+   *  - 물체별 거리(m)·속력(km/h, m/s)을 매 갱신마다 계산해 둔다
+   */
+  function BoxTracker(opts) {
+    opts = opts || {};
+    this.maxAgeMs = opts.maxAgeMs == null ? 1100 : opts.maxAgeMs;
+    this.matchFrac = opts.matchFrac == null ? 0.22 : opts.matchFrac;
+    this.minScore = opts.minScore == null ? 0.45 : opts.minScore;
+    this.posAlpha = opts.posAlpha == null ? 0.5 : opts.posAlpha;
+    this.distAlpha = opts.distAlpha == null ? 0.3 : opts.distAlpha;
+    this.velAlpha = opts.velAlpha == null ? 0.45 : opts.velAlpha;
+    this.maxTracks = opts.maxTracks || 10;
+    this.minKmh = opts.minKmh == null ? 1.0 : opts.minKmh;   // 박스 떨림을 속도로 오인하지 않게
+    this.reset();
+  }
+
+  BoxTracker.prototype.reset = function () {
+    this.tracks = [];
+    this.nextId = 1;
+  };
+
+  BoxTracker.prototype._spawn = function (det, t, opts) {
+    var b = det.bbox;
+    opts = opts || {};
+    var tr = {
+      id: this.nextId++,
+      label: String(det['class'] || det.label || '').toLowerCase(),
+      score: det.score || 0,
+      box: { x: b[0], y: b[1], w: b[2], h: b[3] },
+      lastCx: b[0] + b[2] / 2, lastCy: b[1] + b[3] / 2,
+      bornT: t, lastT: t, hits: 0, missing: 0, seen: false,
+      vx: 0, vy: 0, mps: 0, kmh: 0, meters: 0, distOk: false, distMode: null
+    };
+    // 첫 검출에서도 거리는 바로 나온다 (속력은 프레임이 둘 이상 모여야)
+    var est = estimateDistanceFromBox({
+      box: tr.box, 'class': tr.label,
+      fovDeg: opts.fovDeg > 0 ? opts.fovDeg : 62,
+      frameWidthPx: opts.frameWidthPx > 0 ? opts.frameWidthPx : 1280,
+      frameHeightPx: opts.frameHeightPx > 0 ? opts.frameHeightPx : 720
+    });
+    if (est.ok) { tr.meters = est.meters; tr.distOk = true; tr.distMode = est.mode; }
+    return tr;
+  };
+
+  /**
+   * @param {Array} dets  [{class|label, score, bbox:[x,y,w,h]}]  (프레임 픽셀 좌표)
+   * @param {number} t    이 프레임 시각(ms)
+   * @param {object} opts {frameWidthPx, frameHeightPx, fovDeg}
+   * @returns {Array} 트랙 목록 (살아 있는 것 + 방금 놓친 것)
+   */
+  BoxTracker.prototype.update = function (dets, t, opts) {
+    opts = opts || {};
+    var W = opts.frameWidthPx > 0 ? opts.frameWidthPx : 1280;
+    var H = opts.frameHeightPx > 0 ? opts.frameHeightPx : 720;
+    var fov = opts.fovDeg > 0 ? opts.fovDeg : 62;
+    var self = this;
+
+    var list = (dets || []).filter(function (d) {
+      return d && d.bbox && d.bbox.length >= 4 && (d.bbox[2] > 0) && (d.bbox[3] > 0) &&
+        (d.score == null || d.score >= self.minScore);
+    }).sort(function (a, b) { return (b.score || 0) - (a.score || 0); }).slice(0, this.maxTracks);
+
+    var used = [];
+    for (var u = 0; u < this.tracks.length; u++) used.push(false);
+    var matched = [];
+    var fresh = [];
+
+    list.forEach(function (det) {
+      var cx = det.bbox[0] + det.bbox[2] / 2;
+      var cy = det.bbox[1] + det.bbox[3] / 2;
+      var label = String(det['class'] || det.label || '').toLowerCase();
+      var db = { x: det.bbox[0], y: det.bbox[1], w: det.bbox[2], h: det.bbox[3] };
+      var best = -1, bestScore = 0;
+      for (var i = 0; i < self.tracks.length; i++) {
+        if (used[i]) continue;
+        var tr = self.tracks[i];
+        var tcx = tr.box.x + tr.box.w / 2;
+        var tcy = tr.box.y + tr.box.h / 2;
+        var jump = Math.hypot(cx - tcx, cy - tcy);
+        var overlap = iou(tr.box, db);
+        var sameLabel = tr.label === label;
+        // 검출 간격이 길수록(느린 기기) 물체는 그만큼 멀리 움직인다 → 매칭 반경을 시간에 비례해 늘린다
+        var dtTr = t - tr.lastT;
+        var span = Math.max(1, Math.min(5, dtTr / 250));
+        var maxJump = self.matchFrac * W * span;
+        var near = jump < maxJump;
+        if (!near && overlap < 0.2) continue;
+        if (!sameLabel && overlap < 0.25) continue;   // 클래스가 바뀌면 겹칠 때만 같은 물체로
+        var s = overlap * 2.2 + (near ? 1.4 * (1 - jump / maxJump) : 0) + (sameLabel ? 1.1 : 0);
+        if (s > bestScore) { bestScore = s; best = i; }
+      }
+      if (best >= 0) {
+        used[best] = true;
+        matched.push([self.tracks[best], det]);
+      } else {
+        fresh.push(det);
+      }
+    });
+
+    matched.forEach(function (pair) {
+      var tr = pair[0], det = pair[1];
+      var nx = det.bbox[0], ny = det.bbox[1], nw = det.bbox[2], nh = det.bbox[3];
+      var ncx = nx + nw / 2, ncy = ny + nh / 2;
+      var dt = t - tr.lastT;
+      // 속도는 스무딩된 박스가 아니라 검출된 박스의 중심 이동으로 계산한다
+      // (스무딩 지연이 섞이면 속도가 두 배로 부풀려진다)
+      if (dt > 0 && dt < 1500) {
+        var ivx = ((ncx - tr.lastCx) / dt) * 1000;
+        var ivy = ((ncy - tr.lastCy) / dt) * 1000;
+        var a = self.velAlpha;
+        tr.vx = tr.vx * (1 - a) + ivx * a;
+        tr.vy = tr.vy * (1 - a) + ivy * a;
+      }
+      tr.lastCx = ncx;
+      tr.lastCy = ncy;
+      var p = self.posAlpha;
+      tr.box.x = tr.box.x * (1 - p) + nx * p;
+      tr.box.y = tr.box.y * (1 - p) + ny * p;
+      tr.box.w = tr.box.w * (1 - p) + nw * p;
+      tr.box.h = tr.box.h * (1 - p) + nh * p;
+      tr.label = String(det['class'] || det.label || tr.label).toLowerCase();
+      tr.score = det.score == null ? tr.score : det.score;
+      tr.seen = true;
+      tr.hits++;
+      tr.missing = 0;
+      tr.lastT = t;
+
+      var est = estimateDistanceFromBox({
+        box: tr.box, 'class': tr.label, fovDeg: fov, frameWidthPx: W, frameHeightPx: H
+      });
+      if (est.ok) {
+        tr.meters = tr.meters > 0 ? tr.meters * (1 - self.distAlpha) + est.meters * self.distAlpha : est.meters;
+        tr.distOk = true;
+        tr.distMode = est.mode;
+      }
+
+      var conv = toSpeeds(Math.hypot(tr.vx, tr.vy), {
+        distanceM: tr.meters, fovDeg: fov, frameWidthPx: W
+      });
+      tr.mps = conv.mps;
+      tr.kmh = conv.kmh;
+      // 새 트랙 첫 몇 프레임은 속도 0 (위치가 갑자기 잡히며 생기는 가짜 속도 제거)
+      if (tr.hits < 2 || tr.kmh < self.minKmh) { tr.mps = 0; tr.kmh = 0; }
+    });
+
+    fresh.forEach(function (det) {
+      self.tracks.push(self._spawn(det, t, { frameWidthPx: W, frameHeightPx: H, fovDeg: fov }));
+    });
+
+    // 놓친 트랙 정리
+    this.tracks = this.tracks.filter(function (tr) {
+      if (tr.lastT === t) return true;
+      tr.missing++;
+      tr.seen = false;
+      if (tr.missing > 2) { tr.vx *= 0.5; tr.vy *= 0.5; tr.mps = 0; tr.kmh = 0; }
+      return t - tr.lastT <= self.maxAgeMs;
+    });
+
+    return this.tracks;
+  };
 
   /* ---------------------------------------------------------------------- Gate */
 
@@ -505,6 +805,12 @@
     tiltDistance: tiltDistance,
     normalizeYawDelta: normalizeYawDelta,
     spanDistance: spanDistance,
+    OBJECT_SIZES: OBJECT_SIZES,
+    objectSize: objectSize,
+    focalLengthPx: focalLengthPx,
+    estimateDistanceFromBox: estimateDistanceFromBox,
+    iou: iou,
+    BoxTracker: BoxTracker,
     grayFromRgba: grayFromRgba,
     diffMask: diffMask,
     blobs: blobs,
