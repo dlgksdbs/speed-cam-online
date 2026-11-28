@@ -298,9 +298,10 @@ input[type="range"]::-moz-range-thumb {
 .help {
   background: linear-gradient(180deg, #101720, #0c1016);
   border: 1px solid #1b2330; border-radius: 14px;
-  padding: 9px 12px 10px; flex: 1 1 auto;
+  padding: 9px 12px 10px; flex: 0 1 auto;
   display: flex; flex-direction: column; justify-content: center; gap: 5px;
   min-height: 84px;
+  margin-bottom: auto;
 }
 .help b { font-size: 11px; color: #b9c6d8; letter-spacing: .3px; }
 .help ul { margin: 0; padding: 0 0 0 2px; list-style: none; display: flex; flex-direction: column; gap: 4px; }
