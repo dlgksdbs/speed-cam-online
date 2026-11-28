@@ -64,7 +64,7 @@ npm run test:mobile  # 390×844 실브라우저 35개 항목 (헤드리스 Chrom
 ## 구조
 
 ```
-public/
+docs/                  (GitHub Pages 가 그대로 서비스하는 정적 루트)
   index.html      화면 (390×844 모바일 우선, 다크 스피드건 UI)
   style.css       계기판 스타일 (골드 네온 숫자 · 글래스 패널)
   engine.js       움직임 감지 · 추적 · 게이트 · 단위 변환 (외부 라이브러리 0)

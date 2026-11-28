@@ -71,7 +71,7 @@ function get(pathname) {
   const idx = await get('/');
   ok('GET / 200 html', idx.status === 200 && /text\/html/.test(idx.headers['content-type'] || ''));
   ok('index 에 SPEED CAM · 실시간 추적 · 구간 통과', /SPEED/.test(idx.body) && /실시간 추적/.test(idx.body) && /구간 통과/.test(idx.body));
-  ok('index 가 app.js·engine.js·style.css 를 불러온다', /\/app\.js/.test(idx.body) && /\/engine\.js/.test(idx.body) && /\/style\.css/.test(idx.body));
+  ok('index 가 app.js·engine.js·style.css 를 불러온다 (상대 경로 — Pages 하위 경로 호환)', /["']app\.js/.test(idx.body) && /["']engine\.js/.test(idx.body) && /["']style\.css/.test(idx.body));
   ok('index 모바일 viewport 메타', /width=device-width/.test(idx.body));
 
   const css = await get('/style.css');

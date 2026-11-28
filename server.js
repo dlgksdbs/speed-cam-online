@@ -11,7 +11,7 @@ const express = require('express');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-const PUBLIC_DIR = path.join(__dirname, 'public');
+const PUBLIC_DIR = path.join(__dirname, 'docs');
 const STARTED_AT = Date.now();
 const VERSION = require('./package.json').version;
 
